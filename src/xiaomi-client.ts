@@ -1753,7 +1753,9 @@ export class XiaomiAccountClient {
                 });
 
                 const setCookieLines = extractSetCookieLines(response.headers);
-                mergeCookies(this.accountCookies, setCookieLines);
+                if (requestHost === "account.xiaomi.com") {
+                    mergeCookies(this.accountCookies, setCookieLines);
+                }
                 const text = await response.text();
                 await this.trace("account_request_end", {
                     method,
@@ -2299,22 +2301,93 @@ export class XiaomiAccountClient {
         };
     }
 
-    private async followAccountRedirects(location: string): Promise<void> {
+    private async followAccountRedirects(
+        location: string
+    ): Promise<Record<string, string>> {
+        const result: Record<string, string> = {};
         let currentUrl = resolveAccountUrl(location);
+
         if (!currentUrl) {
-            return;
+            return result;
         }
 
         for (let index = 0; index < 12; index += 1) {
             const { response } = await this.accountRequestRaw(currentUrl, {
                 method: "GET",
             });
-            const nextLocation = response.headers.get("location");
-            if (!nextLocation) {
-                return;
+
+            const url = new URL(currentUrl);
+            const cookies: Record<string, string> = {};
+
+            mergeCookies(
+                cookies,
+                extractSetCookieLines(response.headers)
+            );
+
+            if (
+                url.protocol === "https:" &&
+                url.hostname === "account.xiaomi.com" &&
+                url.pathname === "/pass/serviceLoginAuth2/end"
+            ) {
+                const pragma = response.headers.get("extension-pragma");
+
+                if (pragma) {
+                    try {
+                        const auth = JSON.parse(pragma);
+                        const security = firstNonEmptyText(auth.ssecurity);
+
+                        if (security) {
+                            result.ssecurity = security;
+                        }
+                    } catch {
+                        // Preserve the original login fallback.
+                    }
+                }
+
+                for (const key of ["userId", "cUserId", "passToken"]) {
+                    if (cookies[key] && cookies[key] !== "EXPIRED") {
+                        result[key] = cookies[key];
+                    }
+                }
+
+                await this.trace("verification_auth_header", {
+                    hasExtensionPragma: Boolean(pragma),
+                    hasSsecurity: Boolean(result.ssecurity),
+                    hasPassToken: Boolean(result.passToken),
+                });
             }
+
+            if (
+                url.protocol === "https:" &&
+                url.hostname === "sts.api.io.mi.com" &&
+                url.pathname === "/sts" &&
+                response.ok
+            ) {
+                if (
+                    result.userId &&
+                    cookies.userId &&
+                    result.userId !== cookies.userId
+                ) {
+                    return {};
+                }
+
+                for (const key of ["userId", "cUserId", "serviceToken"]) {
+                    if (cookies[key] && cookies[key] !== "EXPIRED") {
+                        result[key] = cookies[key];
+                    }
+                }
+            }
+
+            const nextLocation = response.headers.get("location");
+
+            if (!nextLocation) {
+                return result;
+            }
+
             currentUrl = new URL(nextLocation, currentUrl).toString();
         }
+
+        return {};
     }
 
     private async buildLoginFailure(auth: any, sid: XiaomiSid): Promise<Error> {
@@ -2559,7 +2632,33 @@ export class XiaomiAccountClient {
             const verificationResult = await this.verifyTicket(sid, options.verifyTicket);
             const verificationLocation = firstNonEmptyText(verificationResult?.location);
             if (verificationLocation) {
-                await this.followAccountRedirects(verificationLocation);
+                const verifiedAuth =
+                    await this.followAccountRedirects(verificationLocation);
+
+                if (
+                    sid === "xiaomiio" &&
+                    verifiedAuth.ssecurity &&
+                    verifiedAuth.serviceToken &&
+                    verifiedAuth.passToken &&
+                    verifiedAuth.userId
+                ) {
+                    this.applyAuthSnapshot(verifiedAuth);
+
+                    this.token[sid] = [
+                        verifiedAuth.ssecurity,
+                        verifiedAuth.serviceToken,
+                    ];
+
+                    this.clearVerificationState();
+                    await this.saveTokenStore();
+
+                    await this.trace("login_request_success", {
+                        sid,
+                        source: "verification_redirect",
+                    });
+
+                    return;
+                }
             }
         }
 
@@ -3222,6 +3321,20 @@ export class XiaomiAccountClient {
                 body: sanitizeText(text),
             });
             throw new Error(`Xiaomi request returned non-JSON response for ${url}: ${text}`);
+        }
+
+        if (response.status === 429 || payload?.code === -127) {
+            const waitSeconds = Number(payload?.result?.wait_second) || 30;
+
+            await this.trace("mi_request_rate_limited", {
+                sid: options.sid,
+                status: response.status,
+                waitSeconds,
+            });
+
+            throw new Error(
+                `Xiaomi API rate limited (HTTP ${response.status}). Retry after ${waitSeconds}s.`
+            );
         }
 
         if (!response.ok || isAuthErrorPayload(payload)) {

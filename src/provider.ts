@@ -8235,7 +8235,19 @@ class XiaoaiCloudPlugin {
         const miio = new MiIOClient(accountClient, config.serverCountry);
         const [minaDevices, miioDevices] = await Promise.all([
             mina.deviceList(),
-            miio.deviceListFull(),
+            miio.deviceListFull().catch((error) => {
+                const message = this.errorMessage(error);
+
+                if (!this.isRateLimitedNetworkError(message)) {
+                    throw error;
+                }
+
+                console.warn(
+                    "[XiaoAI Cloud] MiIO device list rate limited; using MiNA fallback."
+                );
+
+                return [];
+            }),
         ]);
 
         const devices = this.buildLoginDeviceCandidates(minaDevices, miioDevices);
@@ -9273,7 +9285,15 @@ class XiaoaiCloudPlugin {
                 selectedMinaDevice.hardware,
                 hardwareFromModel(minaModel)
             ) || undefined;
-        const miioDevices = await miioClient.deviceListFull();
+        const knownDid = pickFirstString(
+            config.miDid,
+            String(selectedMinaDevice.miotDID || "")
+        );
+
+        const miioDevices =
+            knownDid && inferredHardware
+                ? []
+                : await miioClient.deviceListFull();
         const selectedMiioDevice =
             selectMiioDevice(miioDevices, {
                 miDid: pickFirstString(config.miDid, String(selectedMinaDevice.miotDID || "")),

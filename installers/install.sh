@@ -633,21 +633,21 @@ normalize_installed_plugin_owner() {
 install_plugin() {
   if [ "$DEV_MODE" -eq 1 ]; then
     if [ -n "$PLUGIN_INSTALL_SAFETY_FLAG" ]; then
-      run_openclaw plugins install "$PLUGIN_INSTALL_SAFETY_FLAG" -l "$SOURCE_DIR"
+      run_openclaw plugins install --accept-capabilities "$PLUGIN_INSTALL_SAFETY_FLAG" -l "$SOURCE_DIR"
     else
-      run_openclaw plugins install -l "$SOURCE_DIR"
+      run_openclaw plugins install --accept-capabilities -l "$SOURCE_DIR"
     fi
     return
   fi
 
   if [ -n "$PLUGIN_INSTALL_FORCE_FLAG" ] && [ -n "$PLUGIN_INSTALL_SAFETY_FLAG" ]; then
-    run_openclaw plugins install "$PLUGIN_INSTALL_FORCE_FLAG" "$PLUGIN_INSTALL_SAFETY_FLAG" "$SOURCE_DIR"
+    run_openclaw plugins install --accept-capabilities "$PLUGIN_INSTALL_FORCE_FLAG" "$PLUGIN_INSTALL_SAFETY_FLAG" "$SOURCE_DIR"
   elif [ -n "$PLUGIN_INSTALL_FORCE_FLAG" ]; then
-    run_openclaw plugins install "$PLUGIN_INSTALL_FORCE_FLAG" "$SOURCE_DIR"
+    run_openclaw plugins install --accept-capabilities "$PLUGIN_INSTALL_FORCE_FLAG" "$SOURCE_DIR"
   elif [ -n "$PLUGIN_INSTALL_SAFETY_FLAG" ]; then
-    run_openclaw plugins install "$PLUGIN_INSTALL_SAFETY_FLAG" "$SOURCE_DIR"
+    run_openclaw plugins install --accept-capabilities "$PLUGIN_INSTALL_SAFETY_FLAG" "$SOURCE_DIR"
   else
-    run_openclaw plugins install "$SOURCE_DIR"
+    run_openclaw plugins install --accept-capabilities "$SOURCE_DIR"
   fi
 }
 

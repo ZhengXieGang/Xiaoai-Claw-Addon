@@ -408,3 +408,36 @@ openclaw logs --limit 260 --plain | tail -n 260
 
 ## 如果帮到了你，可以捐赠支持我
 <img width="30%" alt="mm_reward_qrcode_1775163379040" src="https://github.com/user-attachments/assets/f04e53d0-72aa-4cf7-a50c-f79e6606c786" />
+
+## MIoT OAuth backend (experimental, Linux/macOS)
+
+For speakers whose legacy xiaomiio endpoint is unavailable, an optional MIoT control backend reuses a separately authorized mi-home-cli profile. MiNA continues to read conversation history and handle fast media interruption. This is an unofficial third-party client, not an officially supported general-purpose OAuth API; use it only within the scope of an authorization you are entitled to use. Its internal Python interfaces can change, so the bridge targets mi-home-cli==0.1.3 (Python 3.11+). No extra resident service is required.
+
+Example plugin config (merge these keys into existing plugin configuration, do not replace the whole config):
+
+```json
+{
+  "miotBackend": "oauth",
+  "miotOAuth": {
+    "pythonPath": "/opt/mi-home-cli/bin/python",
+    "configDir": "/path/to/mi-home-cli/config",
+    "profile": "default"
+  }
+}
+```
+
+Use your own authorized profile with its region matching serverCountry. Existing miDid, minaDeviceId and hardware configuration still determine the target. The default backend is legacy, so existing installations must explicitly opt in; restart the gateway after changing backend/profile. An OAuth profile is not created or authorized by this plugin. Run `mi auth status --check` and check device permissions through your authorized CLI first. Do not copy OAuth tokens into the plugin config or commit any credentials. Preserve the existing MiNA token store.
+
+OAuth calls are serialized per profile, have an overall caller-visible deadline, and use stdin rather than argv for data. The bridge takes an advisory POSIX lock at <configDir>/profiles/<profile>/.xiaoai-oauth.lock before reading/refreshing OAuth state. All processes using that profile must cooperate: when the gateway is running, either avoid manual operations against the same profile or acquire that exact lock (Linux example, replace paths/profile):
+
+```sh
+flock -x /path/to/mi-home-cli/config/profiles/default/.xiaoai-oauth.lock \
+  env MI_HOME_CONFIG_DIR=/path/to/mi-home-cli/config \
+  /opt/mi-home-cli/bin/mi --profile default auth status --check
+```
+
+Unmodified CLI calls do not take the lock. Never delete a lock file while it may be held. Windows is not supported by this bridge. A timed-out in-flight action may already have reached the device; the bridge deliberately does not retry it. The underlying SDK may refresh and replay once on HTTP 401. Refresh token validity is controlled by the provider and is not guaranteed indefinitely.
+
+OAuth device selection uses MiNA discovery; the legacy device list is not queried in OAuth mode. The selected device must have a valid MIoT DID and hardware/spec. The profile may still need manual authorization or renewal. OAuth errors are classified without exposing tokens or message bodies. Automated mock tests: `npm run test:oauth`. Physical playback, volume write/readback, wake-word interception and token refresh must still be checked on the actual installation before production rollout.
+
+Low-level callers that construct `new MiIOClient(account, region)` directly continue to use the legacy backend. For an explicit OAuth test, pass the third argument `{ pythonPath, configDir, profile }`. The existing standalone legacy status/login scripts have not been migrated by this change; do not use them to validate the OAuth backend.

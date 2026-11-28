@@ -1,3 +1,4 @@
+import { XiaomiOAuthClient } from "./xiaomi-oauth-client.js";
 import { createHash, createHmac, randomBytes } from "crypto";
 import { execFile } from "child_process";
 import {
@@ -3557,6 +3558,7 @@ export class MiNAClient {
 
 export class MiIOClient {
     private readonly baseUrl: string;
+    private readonly oauth = new XiaomiOAuthClient();
 
     constructor(
         private readonly account: XiaomiAccountClient,
@@ -3628,6 +3630,13 @@ export class MiIOClient {
         params: Array<{ did: string; siid: number; piid: number }>,
         options?: XiaomiRequestOptions
     ) {
+        if (params.some(p => this.oauth.supports(p.did))) {
+            if (!params.every(p => this.oauth.supports(p.did))) {
+                throw new Error("Mixed MIoT backends are not supported.");
+            }
+            return this.oauth.getProps(params, options);
+        }
+
         const response = await this.miioRequest<{ result?: any[] }>("/miotspec/prop/get", {
             params
         }, options);
@@ -3638,6 +3647,13 @@ export class MiIOClient {
         params: Array<{ did: string; siid: number; piid: number; value: any }>,
         options?: XiaomiRequestOptions
     ) {
+        if (params.some(p => this.oauth.supports(p.did))) {
+            if (!params.every(p => this.oauth.supports(p.did))) {
+                throw new Error("Mixed MIoT backends are not supported.");
+            }
+            return this.oauth.setProps(params, options);
+        }
+
         const response = await this.miioRequest<{ result?: any[] }>("/miotspec/prop/set", {
             params
         }, options);
@@ -3651,6 +3667,10 @@ export class MiIOClient {
         args: any[] = [],
         options?: XiaomiRequestOptions
     ) {
+        if (this.oauth.supports(did)) {
+            return this.oauth.action(did, siid, aiid, args, options);
+        }
+
         const response = await this.miioRequest<{ result?: { code?: number } }>("/miotspec/action", {
             params: {
                 did,

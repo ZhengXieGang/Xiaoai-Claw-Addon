@@ -10371,44 +10371,19 @@ class XiaoaiCloudPlugin {
     private async playText(text: string) {
         const { device, miio, mina } = await this.ensureActionContext();
 
-        // L05B native TTS through Xiaomi Home OAuth CLI.
+        // Native TTS via the unified MIoT control layer.
         if (String(device.miDid) === "981488349") {
-            const { execFile } = await import("node:child_process");
-            const { promisify } = await import("node:util");
-
-            const run = promisify(execFile);
-
             try {
-                const { stdout } = await run(
-                    "/opt/mi-home-cli/bin/mi",
-                    [
-                        "--channel", "cloud",
-                        "-o", "json",
-                        "action",
-                        String(device.miDid),
-                        "5.3",
-                        `--in=${text}`,
-                    ],
-                    {
-                        timeout: 30000,
-                        maxBuffer: 1024 * 1024,
-                        encoding: "utf8",
-                        env: {
-                            ...process.env,
-                            MI_HOME_CONFIG_DIR:
-                                "/root/.config/mi-home-cli",
-                        },
-                    }
+                const result = await miio.miotAction(
+                    device.miDid,
+                    5,
+                    3,
+                    [text]
                 );
 
-                const result = JSON.parse(stdout);
-
-                if (
-                    result["结果"] !== "成功" ||
-                    result["动作"] !== "intelligent-speaker.play-text"
-                ) {
+                if (result.code !== 0) {
                     throw new Error(
-                        "OAuth native TTS action was not accepted."
+                        `OAuth TTS rejected: code=${result.code}`
                     );
                 }
 
@@ -10417,30 +10392,22 @@ class XiaoaiCloudPlugin {
                 await this.appendDebugTrace(
                     "speaker_oauth_tts_accepted",
                     {
-                        backend: "mi-home-cli",
+                        backend: "mi-home-cli-sdk",
                         siid: 5,
                         aiid: 3,
                     }
                 );
 
                 return true;
-
             } catch (error) {
                 await this.appendDebugTrace(
                     "speaker_oauth_tts_failed",
                     {
-                        backend: "mi-home-cli",
-                        errorType:
-                            error instanceof Error
-                                ? error.name
-                                : "unknown",
+                        backend: "mi-home-cli-sdk",
                     }
                 );
 
-                throw new Error(
-                    "小米 OAuth 原生语音播报失败。",
-                    { cause: error }
-                );
+                throw error;
             }
         }
 

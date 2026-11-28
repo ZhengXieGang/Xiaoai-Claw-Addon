@@ -964,6 +964,8 @@ export class XiaomiAccountClient {
     private loadTokenStorePromise?: Promise<void>;
     private readonly loginPromises = new Map<XiaomiSid, Promise<void>>();
     private readonly sidRefreshPromises = new Map<XiaomiSid, Promise<void>>();
+    private readonly sidRateLimitUntil = new Map<XiaomiSid, number>();
+
     private verificationUrl?: string;
     private verificationMethods: XiaomiVerificationMethod[] = [];
     private identitySession?: string;
@@ -3119,6 +3121,19 @@ export class XiaomiAccountClient {
         timeoutMs?: number;
         maxAttempts?: number;
     }): Promise<T> {
+        const rateLimitUntil =
+            this.sidRateLimitUntil.get(options.sid) || 0;
+
+        if (Date.now() < rateLimitUntil) {
+            const remaining = Math.ceil(
+                (rateLimitUntil - Date.now()) / 1000
+            );
+
+            throw new Error(
+                `Xiaomi API rate limited (HTTP 429). Retry after ${remaining}s.`
+            );
+        }
+
         const allowRelogin = options.allowRelogin !== false;
         const timeoutMs = Number.isFinite(Number(options.timeoutMs))
             ? Math.max(XIAOMI_MIN_FETCH_TIMEOUT_MS, Math.round(Number(options.timeoutMs)))
@@ -3324,7 +3339,19 @@ export class XiaomiAccountClient {
         }
 
         if (response.status === 429 || payload?.code === -127) {
-            const waitSeconds = Number(payload?.result?.wait_second) || 30;
+            const requestedWait = Number(payload?.result?.wait_second);
+            const waitSeconds =
+                Number.isFinite(requestedWait) && requestedWait > 0
+                    ? Math.max(30, requestedWait)
+                    : 30;
+
+            this.sidRateLimitUntil.set(
+                options.sid,
+                Math.max(
+                    this.sidRateLimitUntil.get(options.sid) || 0,
+                    Date.now() + waitSeconds * 1000
+                )
+            );
 
             await this.trace("mi_request_rate_limited", {
                 sid: options.sid,

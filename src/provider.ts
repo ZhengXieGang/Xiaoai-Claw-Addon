@@ -10370,37 +10370,54 @@ class XiaoaiCloudPlugin {
 
     private async playText(text: string) {
         const { device, miio, mina } = await this.ensureActionContext();
-        const action = device.speakerFeatures.playText;
-        if (action) {
-            const result = await miio.miotAction(device.miDid, action.siid, action.aiid, [text]);
-            if (result.code === 0) {
-                this.rememberSelfTriggeredQuery(text, "speak");
-                return true;
+        try {
+            const action = device.speakerFeatures.playText;
+            if (action) {
+                const result = await miio.miotAction(device.miDid, action.siid, action.aiid, [text]);
+                if (result.code === 0) {
+                    this.rememberSelfTriggeredQuery(text, "speak");
+                    return true;
+                }
+                await this.appendDebugTrace("speaker_play_text_failed_code", {
+                    code: result.code,
+                    siid: action.siid,
+                    aiid: action.aiid,
+                });
             }
-            await this.appendDebugTrace("speaker_play_text_failed_code", {
-                code: result.code,
-                siid: action.siid,
-                aiid: action.aiid,
-            });
-        }
-        const messageRouterPost = device.speakerFeatures.messageRouterPost;
-        if (messageRouterPost) {
-            const result = await miio.miotAction(
-                device.miDid,
-                messageRouterPost.siid,
-                messageRouterPost.aiid,
-                [`跟我说 ${text}`]
+            const messageRouterPost = device.speakerFeatures.messageRouterPost;
+            if (messageRouterPost) {
+                const result = await miio.miotAction(
+                    device.miDid,
+                    messageRouterPost.siid,
+                    messageRouterPost.aiid,
+                    [`跟我说 ${text}`]
+                );
+                if (result.code === 0) {
+                    this.rememberSelfTriggeredQuery(text, "speak");
+                    return true;
+                }
+                await this.appendDebugTrace("speaker_message_router_post_failed_code", {
+                    code: result.code,
+                    siid: messageRouterPost.siid,
+                    aiid: messageRouterPost.aiid,
+                    mode: "speak",
+                });
+            }
+        } catch (error) {
+            const message = this.errorMessage(error);
+
+            if (!this.isRateLimitedNetworkError(message)) {
+                throw error;
+            }
+
+            await this.appendDebugTrace(
+                "speaker_miio_tts_rate_limited",
+                { message }
             );
-            if (result.code === 0) {
-                this.rememberSelfTriggeredQuery(text, "speak");
-                return true;
-            }
-            await this.appendDebugTrace("speaker_message_router_post_failed_code", {
-                code: result.code,
-                siid: messageRouterPost.siid,
-                aiid: messageRouterPost.aiid,
-                mode: "speak",
-            });
+
+            console.warn(
+                "[XiaoAI Cloud] MiIO TTS rate limited; using MiNA fallback."
+            );
         }
         const fallback = await mina.textToSpeech(device.minaDeviceId, text);
         if (fallback?.code !== 0) {

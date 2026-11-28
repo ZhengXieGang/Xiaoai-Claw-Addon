@@ -64,6 +64,7 @@
   },
   "scripts": {
     "build": "tsc",
+    "test:oauth": "npm run build && node --test tests/oauth-client.test.mjs",
     "test:install": "node tests/install-overwrite-contract.mjs",
     "login:cli": "npm run build && node scripts/xiaomi-login-cli.mjs",
     "prepack": "npm run build",

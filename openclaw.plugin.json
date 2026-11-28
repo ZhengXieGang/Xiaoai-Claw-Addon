@@ -67,6 +67,21 @@
           "us"
         ]
       },
+      "miotBackend": {
+        "type": "string",
+        "enum": ["legacy", "oauth"],
+        "default": "legacy",
+        "description": "MIoT 控制后端。OAuth 需要预先授权的 mi-home-cli profile，修改后重启网关。"
+      },
+      "miotOAuth": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "pythonPath": {"type": "string", "description": "安装 mi-home-cli 的 Python 解释器路径"},
+          "configDir": {"type": "string", "description": "mi-home-cli 配置根目录"},
+          "profile": {"type": "string", "description": "已授权的 profile，默认 default"}
+        }
+      },
       "hardware": {
         "type": "string",
         "description": "设备硬件型号，例如 L05C。"

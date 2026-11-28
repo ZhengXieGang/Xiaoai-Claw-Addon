@@ -1,4 +1,5 @@
 import path from "path";
+import type { XiaomiOAuthOptions } from "./xiaomi-oauth-client.js";
 import { chmod, mkdir, readFile, readdir, stat, unlink, utimes, writeFile } from "fs/promises";
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import { execFile, spawn } from "child_process";
@@ -68,6 +69,8 @@ interface PluginConfig {
     account?: string;
     password?: string;
     serverCountry: string;
+    miotBackend?: "legacy" | "oauth";
+    miotOAuth?: XiaomiOAuthOptions;
     hardware?: string;
     speakerName?: string;
     miDid?: string;
@@ -2783,6 +2786,16 @@ async function resolvePluginConfig(
             "cn"
         ) || "cn";
 
+    const miotBackend = pickFirstString(apiConfig.miotBackend, env.XIAOAI_CLOUD_MIOT_BACKEND, "legacy") || "legacy";
+    if (miotBackend !== "legacy" && miotBackend !== "oauth") {
+        throw new Error("Invalid miotBackend: expected legacy or oauth.");
+    }
+    const miotOAuth: XiaomiOAuthOptions = {
+        pythonPath: pickFirstString(apiConfig.miotOAuth?.pythonPath, env.XIAOAI_CLOUD_MIOT_OAUTH_PYTHON),
+        configDir: pickFirstString(apiConfig.miotOAuth?.configDir, env.XIAOAI_CLOUD_MIOT_OAUTH_CONFIG_DIR),
+        profile: pickFirstString(apiConfig.miotOAuth?.profile, env.XIAOAI_CLOUD_MIOT_OAUTH_PROFILE),
+    };
+
     const tokenStorePath =
         pickFirstString(
             apiConfig.tokenStorePath,
@@ -2893,6 +2906,8 @@ async function resolvePluginConfig(
             env.MI_PASS
         ),
         serverCountry,
+        miotBackend,
+        miotOAuth,
         hardware: pickFirstString(
             apiConfig.hardware,
             env.XIAOAI_CLOUD_HARDWARE,
@@ -6198,7 +6213,7 @@ class XiaoaiCloudPlugin {
         await this.accountClient.maintainDebugLog(true).catch(() => undefined);
         await this.logMicoapiHelperStatus(config, this.accountClient);
         this.minaClient = new MiNAClient(this.accountClient);
-        this.miioClient = new MiIOClient(this.accountClient, config.serverCountry);
+        this.miioClient = new MiIOClient(this.accountClient, config.serverCountry, config.miotBackend === "oauth" ? (config.miotOAuth || {}) : undefined);
         this.specClient = new MiotSpecClient();
         this.device = await this.resolveDeviceContextFor(
             config,
@@ -8232,10 +8247,10 @@ class XiaoaiCloudPlugin {
         accountClient: XiaomiAccountClient
     ): Promise<LoginDeviceCandidate[]> {
         const mina = new MiNAClient(accountClient);
-        const miio = new MiIOClient(accountClient, config.serverCountry);
+        const miio = new MiIOClient(accountClient, config.serverCountry, config.miotBackend === "oauth" ? (config.miotOAuth || {}) : undefined);
         const [minaDevices, miioDevices] = await Promise.all([
             mina.deviceList(),
-            miio.deviceListFull().catch((error) => {
+            miio.usesOAuth() ? Promise.resolve([]) : miio.deviceListFull().catch((error) => {
                 const message = this.errorMessage(error);
 
                 if (!this.isRateLimitedNetworkError(message)) {
@@ -8486,7 +8501,7 @@ class XiaoaiCloudPlugin {
             await accountClient.invalidateSid("micoapi").catch(() => undefined);
             await accountClient.invalidateSid("xiaomiio").catch(() => undefined);
             await accountClient.clearStoredPassToken().catch(() => undefined);
-            await this.loginRequiredSids(accountClient);
+            await this.loginRequiredSids(accountClient, nextConfig);
             const devices = await this.discoverAvailableDevices(nextConfig, accountClient);
 
             return {
@@ -8992,7 +9007,7 @@ class XiaoaiCloudPlugin {
         this.config = config;
         this.accountClient = accountClient;
         this.minaClient = new MiNAClient(accountClient);
-        this.miioClient = new MiIOClient(accountClient, config.serverCountry);
+        this.miioClient = new MiIOClient(accountClient, config.serverCountry, config.miotBackend === "oauth" ? (config.miotOAuth || {}) : undefined);
         this.specClient = new MiotSpecClient();
         this.device = undefined;
         this.lastConversationTimestamp = 0;
@@ -9018,7 +9033,7 @@ class XiaoaiCloudPlugin {
         accountClient: XiaomiAccountClient
     ): Promise<DeviceContext> {
         const mina = new MiNAClient(accountClient);
-        const miio = new MiIOClient(accountClient, config.serverCountry);
+        const miio = new MiIOClient(accountClient, config.serverCountry, config.miotBackend === "oauth" ? (config.miotOAuth || {}) : undefined);
         const spec = new MiotSpecClient();
         const device = await this.resolveDeviceContextFor(config, mina, miio, spec);
         await this.fetchLatestConversationFor(mina, device).catch(() => null);
@@ -9040,14 +9055,15 @@ class XiaoaiCloudPlugin {
         }
     }
 
-    private async loginRequiredSids(accountClient: XiaomiAccountClient) {
-        for (const sid of CLOUD_LOGIN_SIDS) {
+    private async loginRequiredSids(accountClient: XiaomiAccountClient, config: PluginConfig) {
+        for (const sid of CLOUD_LOGIN_SIDS.filter(sid => config.miotBackend !== "oauth" || sid === "micoapi")) {
             await accountClient.login(sid);
         }
     }
 
     private async continueVerifiedLogin(
         accountClient: XiaomiAccountClient,
+        config: PluginConfig,
         sid: XiaomiSid,
         ticket?: string
     ) {
@@ -9057,7 +9073,7 @@ class XiaoaiCloudPlugin {
         } else {
             await accountClient.login(sid);
         }
-        for (const nextSid of CLOUD_LOGIN_SIDS) {
+        for (const nextSid of CLOUD_LOGIN_SIDS.filter(nextSid => config.miotBackend !== "oauth" || nextSid === "micoapi")) {
             if (nextSid === sid) {
                 continue;
             }
@@ -9090,7 +9106,7 @@ class XiaoaiCloudPlugin {
             await accountClient.invalidateSid("micoapi").catch(() => undefined);
             await accountClient.invalidateSid("xiaomiio").catch(() => undefined);
             await accountClient.clearStoredPassToken().catch(() => undefined);
-            await this.loginRequiredSids(accountClient);
+            await this.loginRequiredSids(accountClient, nextConfig);
 
             if (!this.hasDeviceSelectionSeed(nextConfig)) {
                 return this.finalizeAccountLoginWithoutDevice(nextConfig, accountClient);
@@ -9142,7 +9158,7 @@ class XiaoaiCloudPlugin {
         accountClient.setVerificationState(pending.state);
 
         try {
-            await this.continueVerifiedLogin(accountClient, pending.sid, ticket);
+            await this.continueVerifiedLogin(accountClient, nextConfig, pending.sid, ticket);
         } catch (error) {
             if (error instanceof XiaomiVerificationRequiredError) {
                 this.pendingVerifications.set(sessionId, {
@@ -9290,10 +9306,12 @@ class XiaoaiCloudPlugin {
             String(selectedMinaDevice.miotDID || "")
         );
 
-        const miioDevices =
-            knownDid && inferredHardware
-                ? []
-                : await miioClient.deviceListFull();
+        const miioDevices = miioClient.usesOAuth()
+            ? []
+            : await miioClient.deviceListFull().catch(error => {
+                if (knownDid && inferredHardware && this.isRateLimitedNetworkError(this.errorMessage(error))) return [];
+                throw error;
+            });
         const selectedMiioDevice =
             selectMiioDevice(miioDevices, {
                 miDid: pickFirstString(config.miDid, String(selectedMinaDevice.miotDID || "")),
@@ -10371,13 +10389,15 @@ class XiaoaiCloudPlugin {
     private async playText(text: string) {
         const { device, miio, mina } = await this.ensureActionContext();
 
-        // Native TTS via the unified MIoT control layer.
-        if (String(device.miDid) === "981488349") {
+        // OAuth failures must not fall back to a different speech mechanism.
+        if (miio.usesOAuth()) {
+            const action = device.speakerFeatures.playText;
+            if (!action) throw new Error("当前设备不支持原生文本播报。");
             try {
                 const result = await miio.miotAction(
                     device.miDid,
-                    5,
-                    3,
+                    action.siid,
+                    action.aiid,
                     [text]
                 );
 
@@ -10393,8 +10413,8 @@ class XiaoaiCloudPlugin {
                     "speaker_oauth_tts_accepted",
                     {
                         backend: "mi-home-cli-sdk",
-                        siid: 5,
-                        aiid: 3,
+                        siid: action.siid,
+                        aiid: action.aiid,
                     }
                 );
 
@@ -10404,6 +10424,7 @@ class XiaoaiCloudPlugin {
                     "speaker_oauth_tts_failed",
                     {
                         backend: "mi-home-cli-sdk",
+                        message: this.errorMessage(error),
                     }
                 );
 
@@ -19065,7 +19086,7 @@ class XiaoaiCloudPlugin {
                 );
             }
 
-            if (pauseAction) {
+            if (pauseAction && !miio.usesOAuth()) {
                 attempts.push(
                     miio
                         .miotAction(
@@ -19087,7 +19108,13 @@ class XiaoaiCloudPlugin {
                 );
             }
 
-            return Promise.any(attempts);
+            const minaOrLegacy = Promise.any(attempts);
+            if (!miio.usesOAuth() || options?.singleAttempt || !pauseAction) return minaOrLegacy;
+            return minaOrLegacy.catch(async () => {
+                const result = await miio.miotAction(device.miDid, pauseAction.siid, pauseAction.aiid, [], { timeoutMs: miioTimeoutMs, maxAttempts });
+                if (result.code !== 0) throw new Error("miot pause rejected");
+                return true as const;
+            });
         };
 
         const delaysMs = options?.singleAttempt ? [0] : PAUSE_RETRY_DELAYS_MS;
@@ -19213,7 +19240,7 @@ class XiaoaiCloudPlugin {
             );
         }
 
-        if (stopAction) {
+        if (stopAction && !miio.usesOAuth()) {
             attempts.push(
                 miio
                     .miotAction(device.miDid, stopAction.siid, stopAction.aiid, [])
@@ -19226,7 +19253,13 @@ class XiaoaiCloudPlugin {
             );
         }
 
-        return Promise.any(attempts);
+        const minaOrLegacy = Promise.any(attempts);
+        if (!miio.usesOAuth() || !stopAction) return minaOrLegacy;
+        return minaOrLegacy.catch(async () => {
+            const result = await miio.miotAction(device.miDid, stopAction.siid, stopAction.aiid, []);
+            if (result.code !== 0) throw new Error("miot stop rejected");
+            return true as const;
+        });
     }
 
     private async trySpeakerInterruptBurst(
@@ -19252,7 +19285,7 @@ class XiaoaiCloudPlugin {
             );
         }
 
-        if (device.speakerFeatures.pause) {
+        if (!miio.usesOAuth() && device.speakerFeatures.pause) {
             attempts.push(
                 miio
                     .miotAction(
@@ -19264,7 +19297,7 @@ class XiaoaiCloudPlugin {
                     .catch(() => undefined)
             );
         }
-        if (device.speakerFeatures.stop) {
+        if (!miio.usesOAuth() && device.speakerFeatures.stop) {
             attempts.push(
                 miio
                     .miotAction(
@@ -19320,7 +19353,7 @@ class XiaoaiCloudPlugin {
             commands.push(mina.playerStop(device.minaDeviceId, { media }));
         }
 
-        if (device.speakerFeatures.pause) {
+        if (!miio.usesOAuth() && device.speakerFeatures.pause) {
             commands.push(
                 miio.miotAction(
                     device.miDid,
@@ -19330,7 +19363,7 @@ class XiaoaiCloudPlugin {
                 )
             );
         }
-        if (device.speakerFeatures.stop) {
+        if (!miio.usesOAuth() && device.speakerFeatures.stop) {
             commands.push(
                 miio.miotAction(
                     device.miDid,
@@ -19419,7 +19452,7 @@ class XiaoaiCloudPlugin {
             }
         }
 
-        if (device.speakerFeatures.pause) {
+        if (!miio.usesOAuth() && device.speakerFeatures.pause) {
             addCommand(
                 "miio.pause",
                 miio.miotAction(
@@ -19434,7 +19467,7 @@ class XiaoaiCloudPlugin {
                 )
             );
         }
-        if (stopFallback && device.speakerFeatures.stop) {
+        if (!miio.usesOAuth() && stopFallback && device.speakerFeatures.stop) {
             addCommand(
                 "miio.stop",
                 miio.miotAction(

@@ -3051,6 +3051,7 @@ class XiaoaiCloudPlugin {
     private observedGatewayAuthBaseUrls: string[] = [];
     private startServicePromise?: Promise<void>;
     private serviceGeneration = 0;
+    private initializationAbort?: AbortController;
     private consoleState?: {
         accessToken?: string;
         accessGrants?: PersistedConsoleAccessGrant[];
@@ -3187,19 +3188,24 @@ class XiaoaiCloudPlugin {
     }
 
     async startService(ctx?: { stateDir?: string }) {
-        this.serviceStateDir = readString(ctx?.stateDir);
         if (this.startServicePromise) {
             return this.startServicePromise;
         }
+        this.serviceStateDir = readString(ctx?.stateDir);
 
         const generation = ++this.serviceGeneration;
-        const startPromise = (async () => {
-            this.registerTools();
-            await this.ensureGatewayRouteRegisteredFromCurrentConfig();
+        this.registerTools();
+        this.startServicePromise = this.ensureGatewayRouteRegisteredFromCurrentConfig();
+
+        // Gateway replacement has a short deadline. Xiaomi readiness may take longer.
+        void this.startServicePromise.then(async () => {
+            if (generation !== this.serviceGeneration) return;
+            const ready = this.ensureReady();
+            const signal = this.initializationAbort?.signal;
             try {
-                await this.ensureReady();
+                await ready;
             } catch (error) {
-                if (generation === this.serviceGeneration) {
+                if (generation === this.serviceGeneration && !signal?.aborted) {
                     const message = this.errorMessage(error);
                     this.lastError = message;
                     if (
@@ -3213,16 +3219,16 @@ class XiaoaiCloudPlugin {
                 }
                 return;
             }
-            if (generation === this.serviceGeneration) {
+            if (generation === this.serviceGeneration && !signal?.aborted) {
                 this.startPolling();
             }
-        })();
-
-        this.startServicePromise = startPromise.catch((error) => {
+        }).catch((error) => {
             if (generation === this.serviceGeneration) {
                 this.startServicePromise = undefined;
+                const message = this.errorMessage(error);
+                this.lastError = message;
+                console.error(`[XiaoAI Cloud] 启动语音监听失败: ${message}`);
             }
-            throw error;
         });
 
         return this.startServicePromise;
@@ -3231,12 +3237,12 @@ class XiaoaiCloudPlugin {
     async stopService() {
         this.serviceGeneration += 1;
         this.stopPolling();
+        this.cancelInitialization();
         const startPromise = this.startServicePromise;
         if (startPromise) {
             await startPromise.catch(() => undefined);
         }
         await this.stopOpenclawGatewayClient();
-        this.initPromise = undefined;
         this.config = undefined;
         this.accountClient = undefined;
         this.minaClient = undefined;
@@ -4271,7 +4277,8 @@ class XiaoaiCloudPlugin {
         };
     }
 
-    private async loadConfig(force = false): Promise<PluginConfig> {
+    private async loadConfig(force = false, signal?: AbortSignal): Promise<PluginConfig> {
+        signal?.throwIfAborted();
         if (!force && this.config) {
             return this.config;
         }
@@ -4279,8 +4286,10 @@ class XiaoaiCloudPlugin {
         const config = await resolvePluginConfig(this.api, {
             stateDir: this.serviceStateDir
         });
+        signal?.throwIfAborted();
         this.config = config;
         await this.hydratePersistedAudioCalibrationState(config);
+        signal?.throwIfAborted();
         this.wakeWordPatternSource = config.wakeWordPattern;
         this.wakeWordRegex = new RegExp(config.wakeWordPattern);
         this.continuousDialogWindow = clamp(
@@ -5848,7 +5857,7 @@ class XiaoaiCloudPlugin {
         };
     }
 
-    private async migrateLegacyOpenclawAudioToolPrompts(config: PluginConfig) {
+    private async migrateLegacyOpenclawAudioToolPrompts(config: PluginConfig, signal: AbortSignal) {
         const nextPrompt = normalizeOpenclawVoiceSystemPrompt(
             DEFAULT_XIAOAI_AGENT_WORKSPACE_PROMPT,
             { fallbackToDefault: true }
@@ -5869,6 +5878,7 @@ class XiaoaiCloudPlugin {
         let workspacePromptMigrated = false;
         let workspaceToolsMigrated = false;
         const globalConfig = await readOpenclawGlobalConfig(this.api).catch(() => undefined);
+        signal.throwIfAborted();
         const agentId = this.resolveManagedOpenclawAgentId(nextConfig, globalConfig);
         const { agentConfig } = this.readOpenclawAgentConfig(globalConfig, agentId);
         const workspacePath = this.resolveOpenclawAgentWorkspacePath(
@@ -5882,6 +5892,7 @@ class XiaoaiCloudPlugin {
                 workspacePath,
                 "agents"
             ).catch(() => undefined);
+            signal.throwIfAborted();
             if (
                 agentsFile?.enabled &&
                 looksLikeLegacyXiaoaiAgentWorkspacePrompt(agentsFile.content)
@@ -5894,6 +5905,7 @@ class XiaoaiCloudPlugin {
                 workspacePath,
                 "tools"
             ).catch(() => undefined);
+            signal.throwIfAborted();
             if (
                 toolsFile?.enabled &&
                 looksLikeLegacyXiaoaiToolsWorkspaceRule(toolsFile.content)
@@ -5907,6 +5919,7 @@ class XiaoaiCloudPlugin {
             }
         }
 
+        signal.throwIfAborted();
         if (profilePromptMigrated) {
             this.config = nextConfig;
             await this.persistResolvedProfile(nextConfig, this.device, true);
@@ -6193,12 +6206,15 @@ class XiaoaiCloudPlugin {
 
     private async logMicoapiHelperStatus(
         config: PluginConfig,
-        accountClient: XiaomiAccountClient
+        accountClient: XiaomiAccountClient,
+        signal: AbortSignal
     ) {
         try {
             await accountClient.loadTokenStore();
+            signal.throwIfAborted();
             const hasStoredMicoapi = Boolean(accountClient.getSidToken("micoapi"));
             const helperStatus = await accountClient.getMicoapiPythonRuntimeStatus();
+            signal.throwIfAborted();
             this.helperStatusCache = {
                 status: helperStatus,
                 expiresAt: Date.now() + HELPER_STATUS_CACHE_MS,
@@ -6217,15 +6233,25 @@ class XiaoaiCloudPlugin {
                 );
             }
         } catch (error) {
+            signal.throwIfAborted();
             await this.appendDebugTrace("runtime_dependency_status_error", {
                 message: this.errorMessage(error),
             });
         }
     }
 
+    private cancelInitialization() {
+        this.initializationAbort?.abort();
+        this.initializationAbort = undefined;
+        this.initPromise = undefined;
+    }
+
     private async ensureReady() {
         if (!this.initPromise) {
-            this.initPromise = this.initialize().catch(async (error) => {
+            this.initializationAbort = new AbortController();
+            const { signal } = this.initializationAbort;
+            this.initPromise = this.initialize(signal).catch(async (error) => {
+                signal.throwIfAborted();
                 this.initPromise = undefined;
                 const message = this.errorMessage(error);
                 if (
@@ -6237,7 +6263,8 @@ class XiaoaiCloudPlugin {
                         message,
                     });
                 } else {
-                    await this.handleInitializationFailure(error).catch((portalError) => {
+                    await this.handleInitializationFailure(error, signal).catch((portalError) => {
+                        if (signal.aborted) return;
                         console.error(
                             `[XiaoAI Cloud] 生成登录入口失败: ${this.errorMessage(portalError)}`
                         );
@@ -6249,9 +6276,10 @@ class XiaoaiCloudPlugin {
         return this.initPromise;
     }
 
-    private async initialize() {
-        let config = await this.loadConfig(true);
-        config = await this.migrateLegacyOpenclawAudioToolPrompts(config);
+    private async initialize(signal: AbortSignal) {
+        let config = await this.loadConfig(true, signal);
+        config = await this.migrateLegacyOpenclawAudioToolPrompts(config, signal);
+        signal.throwIfAborted();
         console.log(
             `[XiaoAI Cloud] 小米网络调试日志: ${config.debugLogPath} (${config.debugLogEnabled ? "已开启" : "已关闭"})`
         );
@@ -6265,39 +6293,47 @@ class XiaoaiCloudPlugin {
             pythonCommand: config.pythonCommand,
         });
         await this.accountClient.maintainDebugLog(true).catch(() => undefined);
-        await this.logMicoapiHelperStatus(config, this.accountClient);
+        signal.throwIfAborted();
+        await this.logMicoapiHelperStatus(config, this.accountClient, signal);
+        signal.throwIfAborted();
         this.minaClient = new MiNAClient(this.accountClient);
         this.miioClient = new MiIOClient(this.accountClient, config.serverCountry, config.miotBackend === "oauth" ? (config.miotOAuth || {}) : undefined);
         this.specClient = new MiotSpecClient();
-        this.device = await this.resolveDeviceContextFor(
+        const device = await this.resolveDeviceContextFor(
             config,
             this.minaClient,
             this.miioClient,
             this.specClient
         );
-        await this.primeConversationCursor();
-        await this.persistResolvedProfile(config, this.device, false);
+        signal.throwIfAborted();
+        this.device = device;
+        await this.primeConversationCursor(signal);
+        signal.throwIfAborted();
+        await this.persistResolvedProfile(config, device, false);
+        signal.throwIfAborted();
         this.lastError = undefined;
 
         console.log(
-            `=== XiaoAI Cloud 已就绪 | 模式: ${this.currentMode} | 窗口: ${this.continuousDialogWindow}s | 设备: ${this.device.name} (${this.device.hardware}/${this.device.model}) ===`
+            `=== XiaoAI Cloud 已就绪 | 模式: ${this.currentMode} | 窗口: ${this.continuousDialogWindow}s | 设备: ${device.name} (${device.hardware}/${device.model}) ===`
         );
         this.recordConsoleEvent(
             "system.ready",
             "插件已就绪",
-            `${this.device.name} (${this.device.hardware}/${this.device.model})`,
+            `${device.name} (${device.hardware}/${device.model})`,
             "success"
         );
     }
 
-    private async ensureLoginPortal(): Promise<LoginPortal> {
-        const config = await this.loadConfig(false);
+    private async ensureLoginPortal(signal?: AbortSignal): Promise<LoginPortal> {
+        const config = await this.loadConfig(false, signal);
+        signal?.throwIfAborted();
         if (this.loginPortal) {
             await this.loginPortal.start();
             return this.loginPortal;
         }
 
         const gatewayBaseUrls = await discoverGatewayBaseUrls(this.api);
+        signal?.throwIfAborted();
         const hasGatewayHttpRoute = typeof this.api?.registerHttpRoute === "function";
         const portal = new LoginPortal({
             listenHost: config.authListenHost,
@@ -6322,6 +6358,10 @@ class XiaoaiCloudPlugin {
                 this.appendDebugTrace(event, details),
         });
         await portal.start();
+        if (signal?.aborted) {
+            await portal.stop();
+            signal.throwIfAborted();
+        }
         this.ensureGatewayRouteRegistered(config.authRoutePath);
         this.loginPortal = portal;
         return portal;
@@ -7742,9 +7782,12 @@ class XiaoaiCloudPlugin {
     }
 
     private async ensureGatewayRouteRegisteredFromCurrentConfig() {
+        const generation = this.serviceGeneration;
         try {
             const config = await this.loadConfig(false);
-            this.ensureGatewayRouteRegistered(config.authRoutePath);
+            if (generation === this.serviceGeneration) {
+                this.ensureGatewayRouteRegistered(config.authRoutePath);
+            }
         } catch (error) {
             console.error(
                 `[XiaoAI Cloud] 控制台路由初始化失败: ${this.errorMessage(error)}`
@@ -7771,9 +7814,10 @@ class XiaoaiCloudPlugin {
         return this.loginPortal.getSessionSnapshot(this.loginSessionId);
     }
 
-    private async ensureLoginSession(forceNew = false): Promise<LoginPortalSessionSnapshot> {
-        const config = await this.loadConfig(false);
-        const portal = await this.ensureLoginPortal();
+    private async ensureLoginSession(forceNew = false, signal?: AbortSignal): Promise<LoginPortalSessionSnapshot> {
+        const config = await this.loadConfig(false, signal);
+        const portal = await this.ensureLoginPortal(signal);
+        signal?.throwIfAborted();
         const existing = !forceNew ? this.getLoginSessionSnapshot() : null;
         const refreshForGatewayBase =
             !forceNew &&
@@ -7787,6 +7831,7 @@ class XiaoaiCloudPlugin {
         const session = await portal.createSession(this.buildLoginSeed(config), {
             preferredBaseUrls: this.observedGatewayAuthBaseUrls,
         });
+        signal?.throwIfAborted();
         this.loginSessionId = session.id;
         if (forceNew || refreshForGatewayBase) {
             this.loginNotificationSessionId = undefined;
@@ -7876,12 +7921,14 @@ class XiaoaiCloudPlugin {
         );
     }
 
-    private async handleInitializationFailure(error: unknown) {
+    private async handleInitializationFailure(error: unknown, signal?: AbortSignal) {
         const message = this.errorMessage(error);
-        const config = await this.loadConfig(false).catch(() => this.config);
+        const config = await this.loadConfig(false, signal).catch(() => this.config);
+        signal?.throwIfAborted();
         const accountLinked =
             Boolean(config?.account) &&
             await this.hasPersistedAccountSession(config).catch(() => false);
+        signal?.throwIfAborted();
         if (this.isDeviceSelectionRequiredMessage(message) && accountLinked) {
             this.lastError = "账号已登录，请先在概览页选择要接管的音箱。";
             await this.appendDebugTrace("initialization_waiting_for_device", {
@@ -7900,8 +7947,10 @@ class XiaoaiCloudPlugin {
         await this.appendDebugTrace("initialization_failure", {
             message,
         });
+        signal?.throwIfAborted();
         this.recordConsoleEvent("system.init", "初始化需要用户处理", message, "warn");
-        const session = await this.ensureLoginSession(false);
+        const session = await this.ensureLoginSession(false, signal);
+        signal?.throwIfAborted();
         await this.announceLoginSession(session, message);
     }
 
@@ -8282,7 +8331,7 @@ class XiaoaiCloudPlugin {
     private resetRuntimeState(options?: { preserveVoiceSession?: boolean }) {
         const preserveVoiceSession = options?.preserveVoiceSession === true;
         this.stopPolling();
-        this.initPromise = undefined;
+        this.cancelInitialization();
         this.config = undefined;
         this.accountClient = undefined;
         this.minaClient = undefined;
@@ -9235,7 +9284,7 @@ class XiaoaiCloudPlugin {
         const message = "账号已登录，请返回控制台选择要接管的音箱。";
         await accountClient.saveTokenStore();
         this.stopPolling();
-        this.initPromise = undefined;
+        this.cancelInitialization();
         this.config = config;
         this.accountClient = accountClient;
         this.minaClient = new MiNAClient(accountClient);
@@ -10046,7 +10095,7 @@ class XiaoaiCloudPlugin {
         if (requestId) this.conversationCursorKeys.add(`id:${requestId}`);
     }
 
-    private async primeConversationCursor() {
+    private async primeConversationCursor(signal: AbortSignal) {
         if (!this.minaClient || !this.device) {
             return;
         }
@@ -10056,11 +10105,12 @@ class XiaoaiCloudPlugin {
                 this.device,
                 { hedged: true }
             );
-            if (!latest) {
+            if (!latest || signal.aborted) {
                 return;
             }
             this.advanceConversationCursor(latest);
         } catch (error) {
+            if (signal.aborted) return;
             const message = this.errorMessage(error);
             if (!this.isTransientNetworkError(message)) {
                 this.lastError = message;

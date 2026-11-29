@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { createXiaoaiCloudPlugin } from "../dist/src/provider.js";
 import { savePersistedConsoleState, loadPersistedConsoleState } from "../dist/src/state-store.js";
 import {
@@ -227,6 +228,55 @@ test("mode changes and service shutdown invalidate an acknowledgement in progres
         await plugin.handleIncomingQuery("呼叫大总管");
         assert.deepEqual(speech, []);
         assert.equal(plugin.lastDialogWindowOpenedAt, 0);
+    }
+});
+
+test("Gateway startup and shutdown can finish during Xiaomi device discovery", async () => {
+    for (const stopBeforeDiscovery of [false, true]) {
+        const { plugin, events } = fixture();
+        const device = { name: "speaker-test", hardware: "L05B", model: "xiaomi.wifispeaker.l05b" };
+        const discoveryStarted = Promise.withResolvers();
+        const discovery = Promise.withResolvers();
+        let pollingStarts = 0;
+        plugin.registerTools = () => {};
+        plugin.ensureGatewayRouteRegisteredFromCurrentConfig = async () => {};
+        plugin.loadConfig = async () => ({ serverCountry: "cn", debugLogEnabled: false });
+        plugin.migrateLegacyOpenclawAudioToolPrompts = async config => config;
+        plugin.logMicoapiHelperStatus = async () => {};
+        plugin.resolveDeviceContextFor = () => {
+            discoveryStarted.resolve();
+            return discovery.promise;
+        };
+        plugin.primeConversationCursor = async () => {};
+        plugin.persistResolvedProfile = async () => {};
+        plugin.startPolling = () => { pollingStarts++; };
+
+        const startup = plugin.startService();
+        await discoveryStarted.promise;
+        const ready = plugin.initPromise;
+        try {
+            assert.equal(await Promise.race([startup.then(() => true), nextTurn(false)]), true);
+            assert.equal(pollingStarts, 0);
+            if (stopBeforeDiscovery) {
+                const stop = plugin.stopService();
+                assert.equal(await Promise.race([stop.then(() => true), nextTurn(false)]), true);
+            }
+        } finally {
+            discovery.resolve(device);
+        }
+
+        if (stopBeforeDiscovery) {
+            await assert.rejects(ready, { name: "AbortError" });
+            assert.equal(plugin.device, undefined);
+            assert.equal(pollingStarts, 0);
+            assert.ok(!events.some(([kind]) => kind === "system.ready"));
+        } else {
+            await ready;
+            await nextTurn();
+            assert.equal(plugin.device, device);
+            assert.equal(pollingStarts, 1);
+            await plugin.stopService();
+        }
     }
 });
 

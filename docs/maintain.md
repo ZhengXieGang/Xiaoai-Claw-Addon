@@ -31,7 +31,7 @@ flowchart TD
 ## 1. 顶层运行时边界
 
 ```mermaid
-flowchart LR
+flowchart TB
     User[用户] --> Speaker[小爱音箱]
     Speaker <--> XiaomiCloud[小米云 MiNA / MiIO / MIOT]
     XiaomiCloud <--> XiaomiClient["src/xiaomi-client.ts\nXiaomiAccountClient / MiNAClient / MiIOClient / MiotSpecClient"]

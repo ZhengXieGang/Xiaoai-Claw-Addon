@@ -4817,7 +4817,7 @@ function initConsolePage() {
     }
 
     if (els.wakeWordInput) {
-      const nextWakeWordPattern = data.wakeWordPattern || "小[虾瞎侠下夏霞]";
+      const nextWakeWordPattern = data.wakeWordPattern || "小龙虾";
       if (document.activeElement !== els.wakeWordInput || !state.wakeWordDirty) {
         els.wakeWordInput.value = nextWakeWordPattern;
         state.wakeWordDirty = false;

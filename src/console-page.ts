@@ -429,7 +429,7 @@ ${renderSharedHead("XiaoAI Cloud Console", assetBasePath)}
                     id="wakeWordInput"
                     class="text-field wakeword-input"
                     type="text"
-                    placeholder="例如：小虾同学 或 小[虾下夏霞]，"
+                    placeholder="例如小龙虾或小[龙龍][虾蝦]"
                     autocomplete="off"
                     spellcheck="false"
                   />

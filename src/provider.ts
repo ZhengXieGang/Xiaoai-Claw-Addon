@@ -624,7 +624,7 @@ interface ConversationInterceptSupplementalGuardState {
 }
 
 const DEFAULT_TRANSITION_PHRASES = ["让我想想", "嗯，稍等一下", "好的，我想想"];
-const DEFAULT_WAKE_WORD_PATTERN = "小[虾瞎侠下夏霞]";
+const DEFAULT_WAKE_WORD_PATTERN = "小龙虾";
 const DEFAULT_DIALOG_WINDOW_SECONDS = 30;
 const DEFAULT_AUTH_PORT = 17890;
 const DEFAULT_AUTH_ROUTE_PATH = "/api/xiaoai-cloud";
@@ -20819,7 +20819,7 @@ class XiaoaiCloudPlugin {
                 password: authState.password,
                 clientName: "gateway-client",
                 clientDisplayName: "xiaoai-cloud-plugin",
-                clientVersion: "1.0.0",
+                clientVersion: "1.1.0",
                 mode: "backend",
                 role: "operator",
                 scopes: ["operator.read", "operator.write"],
@@ -22079,7 +22079,7 @@ class XiaoaiCloudPlugin {
                 "修改插件当前使用的唤醒词规则。pattern 可以直接写固定短语，也可以写正则源码；如果只是普通文字，插件会自动按字面匹配。",
             parameters: schemaObject({
                 pattern: schemaString({
-                    description: "新的唤醒词短语或正则源码，例如“小爱同学”或“小[虾瞎侠下夏霞]”",
+                    description: "新的唤醒词短语或正则源码，例如“小龙虾”或“小[龙龍][虾蝦]”",
                 }),
             }),
             execute: async (_id: string, params: { pattern: string }) => {

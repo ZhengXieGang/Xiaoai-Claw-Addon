@@ -38,7 +38,7 @@ export function resolveWakeConfirmation(value: unknown): WakeConfirmationConfig 
     if (config.enabled === false) return undefined;
     return {
         enabled: true,
-        assistantName: text(config.assistantName, "我"),
+        assistantName: text(config.assistantName, "小龙虾"),
         prefixes: phrases(config.prefixes, DEFAULT_PREFIXES),
         allowBareWakeWord: config.allowBareWakeWord !== false,
         replyTemplate: text(config.replyTemplate, DEFAULT_REPLY),

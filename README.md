@@ -7,7 +7,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/OpenClaw-Plugin-1f6feb?style=flat-square" alt="OpenClaw Plugin">
   <img src="https://img.shields.io/badge/Node.js-22.22.3%2B%20%7C%2024.15%2B%20%7C%2025.9%2B-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 22.22.3+ | 24.15+ | 25.9+">
-  <img src="https://img.shields.io/badge/TypeScript-5.x-3178c6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 5">
+  <img src="https://img.shields.io/badge/TypeScript-7.x-3178c6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 7">
 </p>
 
 ## 这是什么

@@ -3074,7 +3074,7 @@ class XiaoaiCloudPlugin {
     private polling = false;
     private pollTimer?: NodeJS.Timeout;
     private lastConversationTimestamp = 0;
-    private lastConversationRequestId = "";
+    private readonly conversationCursorKeys = new Set<string>();
     private lastConversationQuery = "";
     private currentMode: InterceptMode = "wake";
     private continuousDialogWindow = DEFAULT_DIALOG_WINDOW_SECONDS;
@@ -3244,7 +3244,7 @@ class XiaoaiCloudPlugin {
         this.specClient = undefined;
         this.device = undefined;
         this.lastConversationTimestamp = 0;
-        this.lastConversationRequestId = "";
+        this.conversationCursorKeys.clear();
         this.lastConversationQuery = "";
         this.latestConversationFetchKey = undefined;
         this.latestConversationFetchPromise = undefined;
@@ -5147,7 +5147,7 @@ class XiaoaiCloudPlugin {
         }
     }
 
-    private async fetchLocalSpeechConversationHistory(
+    private async fetchLocalConversationHistory(
         limit = 20
     ): Promise<ConsoleConversationEntry[]> {
         const state = await this.loadConsoleState(false);
@@ -5165,25 +5165,29 @@ class XiaoaiCloudPlugin {
                         item.kind === "console.audio" ||
                         item.kind === "wake.confirmed" ||
                         item.kind === "wake.exited" ||
-                        item.kind === "conversation.transition"
+                        item.kind === "conversation.transition" ||
+                        (item.kind === "console.chat" && item.conversationId)
                     ) &&
                     typeof item.detail === "string" &&
                     item.detail.trim()
             )
-            .map((item: any, index: number) => ({
-                id: `local-speak-${item.id || index}`,
-                time:
-                    typeof item.time === "string" && item.time.trim()
+            .map((item, index): ConsoleConversationEntry => {
+                const isConsoleQuery = item.kind === "console.chat";
+                const detail = normalizeEventText(item.detail, 1000) || "";
+                return {
+                    id: (isConsoleQuery && item.conversationId) || `local-speak-${item.id || index}`,
+                    time: typeof item.time === "string" && item.time.trim()
                         ? item.time
                         : new Date().toISOString(),
-                query: "",
-                answers: [normalizeEventText(item.detail, 1000) || item.detail.trim()],
-                source: item.kind.startsWith("wake.") ? "wake-confirmation" as const
-                    : item.kind === "conversation.transition" ? "transition" as const
-                    : item.kind.startsWith("console.") ? "console" as const : "openclaw" as const,
-                agentId: item.agentId,
-                route: item.kind === "wake.exited" ? "exit" as const : undefined,
-            }))
+                    query: isConsoleQuery ? detail : "",
+                    answers: isConsoleQuery ? [] : [detail],
+                    source: item.kind.startsWith("wake.") ? "wake-confirmation"
+                        : item.kind === "conversation.transition" ? "transition"
+                        : item.kind.startsWith("console.") ? "console" : "openclaw",
+                    agentId: item.agentId,
+                    route: item.kind === "wake.exited" ? "exit" : item.route,
+                };
+            })
             .sort(
                 (left: ConsoleConversationEntry, right: ConsoleConversationEntry) =>
                     Date.parse(left.time) - Date.parse(right.time)
@@ -5195,7 +5199,7 @@ class XiaoaiCloudPlugin {
     private async getConsoleConversationFeed(limit = 20): Promise<ConsoleConversationEntry[]> {
         const max = clamp(Math.round(limit || 20), 1, CONSOLE_FETCH_LIMIT);
         const [localEntries, cloudEntries] = await Promise.all([
-            this.fetchLocalSpeechConversationHistory(max),
+            this.fetchLocalConversationHistory(max),
             this.minaClient && this.device
                 ? this.fetchConversationHistory(max).catch((error) => {
                     const message = this.errorMessage(error);
@@ -5211,10 +5215,11 @@ class XiaoaiCloudPlugin {
         const routes = new Map((state.events || [])
             .filter(event => event.conversationId && event.route)
             .map(event => [event.conversationId, event.route]));
-        for (const entry of cloudEntries) {
-            entry.route = routes.get(entry.id);
+        const entries = [...cloudEntries, ...localEntries];
+        for (const entry of entries) {
+            entry.route = routes.get(entry.id) ?? entry.route;
         }
-        return [...cloudEntries, ...localEntries]
+        return entries
             .sort(
                 (left: ConsoleConversationEntry, right: ConsoleConversationEntry) =>
                     Date.parse(left.time) - Date.parse(right.time)
@@ -6627,6 +6632,41 @@ class XiaoaiCloudPlugin {
                     return true;
                 }
                 const startedAt = Date.now();
+                await this.ensureReady();
+                const localWake = this.resolveLocalWakeCommand(text);
+                if (localWake) {
+                    const conversationId = `console-${randomBytes(10).toString("hex")}`;
+                    const route = localWake.kind === "confirm" ? "wake-confirmation" : "exit";
+                    this.recordConsoleEvent("console.chat", "控制台发出本地口令", text, "info", {
+                        conversationId,
+                        route,
+                    });
+                    const result = await this.replyToLocalWakeCommand(localWake.kind, text, localWake.config, {
+                        conversationId,
+                    });
+                    await this.consoleStateWriteQueue;
+                    if (!result) throw new Error("本地口令已取消，请重试。");
+                    if (!result.reply) {
+                        const message = localWake.kind === "exit"
+                            ? "已退出对话。音箱确认播报失败。"
+                            : "本地唤醒确认播报失败。";
+                        throw new Error(`${message}${result.error}`);
+                    }
+                    const conversation: ConsoleConversationEntry = {
+                        id: conversationId,
+                        time: new Date().toISOString(),
+                        query: text,
+                        answers: [result.reply],
+                        source: "wake-confirmation",
+                        route,
+                    };
+                    sendJson(response, 200, {
+                        ok: true,
+                        message: localWake.kind === "confirm" ? "本地唤醒确认播报已提交。" : "已退出对话。确认播报已提交。",
+                        conversation,
+                    });
+                    return true;
+                }
                 const ok = await this.executeDirective(text, false);
                 if (!ok) {
                     throw new Error("小爱暂时没有接受这条指令。");
@@ -8145,6 +8185,14 @@ class XiaoaiCloudPlugin {
         }
     }
 
+    private resolveLocalWakeCommand(query: string, nowSeconds = Date.now() / 1000) {
+        const config = this.config?.wakeConfirmation;
+        if (this.currentMode !== "wake" || !config) return undefined;
+        const kind = matchLocalWakeCommand(query, this.wakeWordPatternSource,
+            config, this.isDialogWindowActive(nowSeconds));
+        return kind ? { kind, config } : undefined;
+    }
+
     private async replyToLocalWakeCommand(
         kind: "confirm" | "exit",
         query: string,
@@ -8152,6 +8200,7 @@ class XiaoaiCloudPlugin {
         hint?: ConversationInterceptHint
     ) {
         const operation = { kind, generation: this.serviceGeneration };
+        const conversationId = hint?.conversationId;
         this.localWakeOperation = operation;
         // Cancel every scheduled guard before issuing local speech. Already-sent
         // pause commands are drained below, so they cannot arrive after our TTS.
@@ -8172,8 +8221,22 @@ class XiaoaiCloudPlugin {
                 const plan = this.buildConversationInterceptGuardPlan(device.minaDeviceId, hint);
                 if (plan.primarySilenceDelayMs > 0) await sleep(plan.primarySilenceDelayMs);
                 if (!isCurrent()) return;
-                await this.sendFastSpeakerInterruptCommand(device, mina, miio, `local_wake_${kind}`);
+                const interrupt = await this.sendFastSpeakerInterruptCommand(device, mina, miio, `local_wake_${kind}`);
                 await this.drainSpeakerInterrupts();
+                if (!isCurrent()) return;
+                if (!interrupt.accepted) {
+                    const error = await this.sendStopCommand(device, mina, miio, {
+                        timeoutMs: SPEAKER_FAST_INTERRUPT_TIMEOUT_MS,
+                        maxAttempts: SPEAKER_FAST_INTERRUPT_MAX_ATTEMPTS,
+                    }).then(() => undefined, error => this.errorMessage(error));
+                    await this.drainSpeakerInterrupts();
+                    await this.appendDebugTrace("local_wake_interrupt_fallback", {
+                        kind,
+                        deviceId: device.minaDeviceId,
+                        accepted: error === undefined,
+                        error,
+                    }).catch(() => undefined);
+                }
                 await sleep(CONVERSATION_INTERCEPT_TRANSITION_ASSUME_QUIET_AFTER_INTERRUPT_MS);
                 if (!isCurrent()) return;
                 const reply = kind === "confirm"
@@ -8187,26 +8250,28 @@ class XiaoaiCloudPlugin {
                 }
                 this.recordConsoleEvent(kind === "confirm" ? "wake.confirmed" : "wake.exited",
                     kind === "confirm" ? "本地唤醒确认 · 未调用 LLM" : "本地退出对话 · 未调用 LLM",
-                    reply, "success");
+                    reply, "success", { conversationId });
                 await this.appendDebugTrace(`local_wake_${kind}_accepted`, {
                     deviceId: device.minaDeviceId,
                     windowOpensAtMs: kind === "confirm" ? this.lastDialogWindowOpenedAt * 1000 : undefined,
                     windowTiming: kind === "confirm" ? "estimated" : undefined,
                 }).catch(() => undefined);
+                return { reply };
             } catch (error) {
                 if (!isCurrent()) return;
                 const message = this.errorMessage(error);
                 console.warn(`[唤醒确认] 本地播报失败: ${message}`);
                 this.recordConversationRoute("failed", query, hint);
-                this.recordConsoleEvent("wake.failed", "本地唤醒/退出播报失败", message, "error");
-                await this.appendDebugTrace("local_wake_reply_failed", { kind, message });
+                this.recordConsoleEvent("wake.failed", "本地唤醒/退出播报失败", message, "error", { conversationId });
+                await this.appendDebugTrace("local_wake_reply_failed", { kind, message }).catch(() => undefined);
+                return { error: message };
             } finally {
                 if (this.localWakeOperation === operation) this.localWakeOperation = undefined;
             }
         };
         const next = this.localWakeReplyQueue.then(run, run);
-        this.localWakeReplyQueue = next.catch(() => undefined);
-        await next;
+        this.localWakeReplyQueue = next.then(() => undefined, () => undefined);
+        return next;
     }
 
     private applyInterceptMode(mode: InterceptMode) {
@@ -8225,7 +8290,7 @@ class XiaoaiCloudPlugin {
         this.specClient = undefined;
         this.device = undefined;
         this.lastConversationTimestamp = 0;
-        this.lastConversationRequestId = "";
+        this.conversationCursorKeys.clear();
         this.lastConversationQuery = "";
         this.latestConversationFetchKey = undefined;
         this.latestConversationFetchPromise = undefined;
@@ -9178,7 +9243,7 @@ class XiaoaiCloudPlugin {
         this.specClient = new MiotSpecClient();
         this.device = undefined;
         this.lastConversationTimestamp = 0;
-        this.lastConversationRequestId = "";
+        this.conversationCursorKeys.clear();
         this.lastConversationQuery = "";
         this.clearWaitingForResponse("login_without_device");
         this.lastDialogWindowOpenedAt = 0;
@@ -9755,6 +9820,7 @@ class XiaoaiCloudPlugin {
         options?: {
             timeoutMs?: number;
             maxAttempts?: number;
+            unprocessedOnly?: boolean;
         }
     ): Promise<any | null> {
         const startedAtMs = Date.now();
@@ -9798,7 +9864,10 @@ class XiaoaiCloudPlugin {
                 device.minaDeviceId,
                 Date.now() - startedAtMs
             );
-            return this.selectLatestConversationCandidate(records);
+            const candidates = options?.unprocessedOnly
+                ? records.filter((record: any) => !this.hasProcessedConversationRecord(record))
+                : records;
+            return this.selectLatestConversationCandidate(candidates);
         } catch (error) {
             const consecutiveFailures = this.noteConversationFetchFailure(
                 device.minaDeviceId
@@ -9863,9 +9932,12 @@ class XiaoaiCloudPlugin {
         device: DeviceContext,
         options?: {
             hedged?: boolean;
+            unprocessedOnly?: boolean;
         }
     ): Promise<any | null> {
-        const key = `${device.hardware}:${device.minaDeviceId}`;
+        const unprocessedOnly = options?.unprocessedOnly === true;
+        const key = `${device.hardware}:${device.minaDeviceId}:${unprocessedOnly}`;
+        const fetchCandidate = () => this.performConversationFetch(minaClient, device, { unprocessedOnly });
         const allowHedge =
             options?.hedged === true &&
             this.shouldUseHedgedConversationFetch(device.minaDeviceId) &&
@@ -9873,7 +9945,7 @@ class XiaoaiCloudPlugin {
         if (allowHedge) {
             const primaryStartedAtMs = Date.now();
             const primary: Promise<ConversationFetchWinner> =
-                this.performConversationFetch(minaClient, device).then(
+                fetchCandidate().then(
                 (record) => ({
                     record,
                     source: "primary" as const,
@@ -9892,7 +9964,7 @@ class XiaoaiCloudPlugin {
                     return primary;
                 }
                 const hedgeStartedAtMs = Date.now();
-                const record = await this.performConversationFetch(minaClient, device);
+                const record = await fetchCandidate();
                 return {
                     record,
                     source: "hedge" as const,
@@ -9938,7 +10010,7 @@ class XiaoaiCloudPlugin {
             return this.latestConversationFetchPromise;
         }
 
-        const request = this.performConversationFetch(minaClient, device);
+        const request = fetchCandidate();
 
         this.latestConversationFetchKey = key;
         this.latestConversationFetchPromise = request;
@@ -9951,6 +10023,27 @@ class XiaoaiCloudPlugin {
                 this.latestConversationFetchPromise = undefined;
             }
         }
+    }
+
+    private hasProcessedConversationRecord(record: any) {
+        const timestamp = Number(record?.time || 0);
+        if (timestamp !== this.lastConversationTimestamp) {
+            return timestamp < this.lastConversationTimestamp;
+        }
+        const requestId = String(record?.requestId || "");
+        const query = String(record?.query || "").trim();
+        return this.conversationCursorKeys.has(requestId ? `id:${requestId}` : `query:${query}`);
+    }
+
+    private advanceConversationCursor(record: any) {
+        const timestamp = Number(record.time || 0);
+        const requestId = String(record.requestId || "");
+        const query = String(record.query || "").trim();
+        if (timestamp !== this.lastConversationTimestamp) this.conversationCursorKeys.clear();
+        this.lastConversationTimestamp = timestamp;
+        this.lastConversationQuery = query;
+        this.conversationCursorKeys.add(`query:${query}`);
+        if (requestId) this.conversationCursorKeys.add(`id:${requestId}`);
     }
 
     private async primeConversationCursor() {
@@ -9966,9 +10059,7 @@ class XiaoaiCloudPlugin {
             if (!latest) {
                 return;
             }
-            this.lastConversationTimestamp = Number(latest.time || 0);
-            this.lastConversationRequestId = String(latest.requestId || "");
-            this.lastConversationQuery = String(latest.query || "");
+            this.advanceConversationCursor(latest);
         } catch (error) {
             const message = this.errorMessage(error);
             if (!this.isTransientNetworkError(message)) {
@@ -9990,6 +10081,7 @@ class XiaoaiCloudPlugin {
 
         return this.fetchLatestConversationFor(this.minaClient, this.device, {
             hedged: true,
+            unprocessedOnly: true,
         });
     }
 
@@ -10100,28 +10192,12 @@ class XiaoaiCloudPlugin {
         const recordAgeMs =
             latestTimestamp > 0 ? Math.max(0, Date.now() - latestTimestamp) : 0;
 
-        if (!latestQuery) {
+        if (!latestQuery || this.hasProcessedConversationRecord(latest)) {
             return;
         }
 
         const normalizedConversation = this.normalizeConversationRecord(latest);
-
-        const isDuplicate =
-            latestTimestamp < this.lastConversationTimestamp ||
-            (latestTimestamp === this.lastConversationTimestamp &&
-                latestRequestId &&
-                latestRequestId === this.lastConversationRequestId) ||
-            (latestTimestamp === this.lastConversationTimestamp &&
-                !latestRequestId &&
-                latestQuery === this.lastConversationQuery);
-
-        if (isDuplicate) {
-            return;
-        }
-
-        this.lastConversationTimestamp = latestTimestamp;
-        this.lastConversationRequestId = latestRequestId;
-        this.lastConversationQuery = latestQuery;
+        this.advanceConversationCursor(latest);
 
         if (
             this.shouldIgnoreStaleConversationRecord(
@@ -10188,15 +10264,12 @@ class XiaoaiCloudPlugin {
         query: string,
         hint?: ConversationInterceptHint
     ) {
-        const confirmation = this.config?.wakeConfirmation;
-        if (this.currentMode === "wake" && confirmation) {
-            const localCommand = matchLocalWakeCommand(query, this.wakeWordPatternSource,
-                confirmation, this.isDialogWindowActive());
-            if (localCommand) {
-                await this.replyToLocalWakeCommand(localCommand, query, confirmation, hint);
-                return;
-            }
+        const localWake = this.resolveLocalWakeCommand(query);
+        if (localWake) {
+            await this.replyToLocalWakeCommand(localWake.kind, query, localWake.config, hint);
+            return;
         }
+        const confirmation = this.config?.wakeConfirmation;
         switch (this.currentMode) {
             case "silent":
                 this.recordConversationRoute("native", query, hint);
@@ -10308,6 +10381,7 @@ class XiaoaiCloudPlugin {
 
         const comparable = comparableDirectiveText(normalized) || comparableConversationText(normalized);
         this.pruneRecentSelfTriggeredQueries(queryTimeMs || Date.now());
+        const localWake = this.resolveLocalWakeCommand(query);
         const matched = [
             ...this.recentSelfTriggeredQueries,
             ...XiaoaiCloudPlugin.sharedRecentSelfTriggeredQueries,
@@ -10323,7 +10397,7 @@ class XiaoaiCloudPlugin {
                 if (item.text === normalized || (comparable && comparable === item.comparable)) {
                     return true;
                 }
-                if (item.exactMatchOnly) return false;
+                if (item.exactMatchOnly || (localWake && item.source === "speak")) return false;
                 if (!comparable || !item.comparable) {
                     return false;
                 }
@@ -10383,9 +10457,8 @@ class XiaoaiCloudPlugin {
             case "wake":
             default: {
                 const confirmation = this.config?.wakeConfirmation;
-                if (confirmation && (
-                    matchLocalWakeCommand(query, this.wakeWordPatternSource, confirmation, this.isDialogWindowActive(nowSeconds)) ||
-                    matchesPrefixedWakeWord(query, this.wakeWordPatternSource, confirmation)
+                if (this.resolveLocalWakeCommand(query, nowSeconds) || (
+                    confirmation && matchesPrefixedWakeWord(query, this.wakeWordPatternSource, confirmation)
                 )) return true;
                 const timeSinceWindowOpened = nowSeconds - this.lastDialogWindowOpenedAt;
                 const isWakeWordTriggered = this.wakeWordRegex.test(query);
@@ -19419,14 +19492,15 @@ class XiaoaiCloudPlugin {
     private async sendStopCommand(
         device: DeviceContext,
         mina: MiNAClient,
-        miio: MiIOClient
+        miio: MiIOClient,
+        options?: { timeoutMs: number; maxAttempts: number }
     ) {
         const stopAction = device.speakerFeatures.stop;
         const attempts: Promise<true>[] = [];
 
         for (const media of SPEAKER_CONTROL_MEDIA_CANDIDATES) {
             attempts.push(
-                mina.playerStop(device.minaDeviceId, { media }).then((result) => {
+                mina.playerStop(device.minaDeviceId, { media, ...options }).then((result) => {
                     const parsedCode = Number((result as any)?.code);
                     if (!Number.isFinite(parsedCode) || parsedCode === 0) {
                         return true as const;
@@ -19439,7 +19513,7 @@ class XiaoaiCloudPlugin {
         if (stopAction && !miio.usesOAuth()) {
             attempts.push(
                 miio
-                    .miotAction(device.miDid, stopAction.siid, stopAction.aiid, [])
+                    .miotAction(device.miDid, stopAction.siid, stopAction.aiid, [], options)
                     .then((result) => {
                         if (result.code === 0) {
                             return true as const;
@@ -19452,7 +19526,7 @@ class XiaoaiCloudPlugin {
         const minaOrLegacy = Promise.any(attempts.map(task => this.trackSpeakerInterrupt(task)));
         if (!miio.usesOAuth() || !stopAction) return minaOrLegacy;
         return minaOrLegacy.catch(async () => {
-            const result = await miio.miotAction(device.miDid, stopAction.siid, stopAction.aiid, []);
+            const result = await miio.miotAction(device.miDid, stopAction.siid, stopAction.aiid, [], options);
             if (result.code !== 0) throw new Error("miot stop rejected");
             return true as const;
         });

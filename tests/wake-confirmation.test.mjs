@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { createXiaoaiCloudPlugin } from "../dist/src/provider.js";
 import { savePersistedConsoleState, loadPersistedConsoleState } from "../dist/src/state-store.js";
 import {
@@ -181,6 +182,44 @@ test("local acknowledgement drains all parallel pause commands and cancels old g
     plugin.stopPolling();
 });
 
+test("rejected fast pauses trigger one bounded stop before best-effort confirmation", async () => {
+    for (const stopCode of [0, 1]) {
+        const { plugin, events } = fixture();
+        const calls = [];
+        const fallbacks = [];
+        plugin.device.speakerFeatures.stop = { siid: 5, aiid: 2 };
+        const mina = {
+            playerPause: async () => { calls.push("pause"); return { code: 1 }; },
+            playerStop: async (_device, { timeoutMs, maxAttempts }) => {
+                assert.ok(timeoutMs > 0 && timeoutMs <= 1000);
+                assert.equal(maxAttempts, 1);
+                calls.push("MiNA stop");
+                return { code: 1 };
+            },
+        };
+        const miio = {
+            usesOAuth: () => true,
+            miotAction: async (_device, _siid, _aiid, _args, { timeoutMs, maxAttempts }) => {
+                assert.ok(timeoutMs > 0 && timeoutMs <= 1000);
+                assert.equal(maxAttempts, 1);
+                calls.push("OAuth stop");
+                return { code: stopCode };
+            },
+        };
+        delete plugin.sendFastSpeakerInterruptCommand;
+        plugin.ensureActionContext = async () => ({ device: plugin.device, mina, miio });
+        plugin.playText = async () => { calls.push("speak"); return true; };
+        plugin.appendDebugTrace = async (kind, detail) => {
+            if (kind === "local_wake_interrupt_fallback") fallbacks.push(detail.accepted);
+        };
+
+        await plugin.handleIncomingQuery("呼叫大总管");
+        assert.deepEqual(calls, ["pause", "pause", "MiNA stop", "MiNA stop", "OAuth stop", "speak"]);
+        assert.deepEqual(fallbacks, [stopCode === 0]);
+        assert.ok(events.some(([kind]) => kind === "wake.confirmed"));
+    }
+});
+
 test("mode changes and service shutdown invalidate an acknowledgement in progress", async () => {
     for (const invalidate of [plugin => plugin.applyInterceptMode("silent"), plugin => { plugin.serviceGeneration++; }]) {
         const { plugin, speech } = fixture();
@@ -210,6 +249,103 @@ test("native OAuth TTS records confirmation in existing echo suppression, withou
         "long acknowledgements need echo suppression through their playback tail");
     assert.deepEqual(forwards, []);
     plugin.stopPolling();
+});
+
+test("ordinary speech keeps full echo suppression but does not swallow local wake or exit commands", () => {
+    const { plugin } = fixture();
+    const reply = "你好，我是大总管。想结束时请说退出对话。";
+    plugin.rememberSelfTriggeredQuery(reply, "speak");
+    plugin.armDialogWindow();
+    const afterSpeech = Date.now() + 2_000;
+    assert.equal(plugin.shouldIgnoreSelfTriggeredQuery("大总管", afterSpeech), false);
+    assert.equal(plugin.shouldIgnoreSelfTriggeredQuery("退出对话", afterSpeech), false);
+    assert.equal(plugin.shouldIgnoreSelfTriggeredQuery(reply, afterSpeech), true);
+    assert.equal(plugin.shouldIgnoreSelfTriggeredQuery("我是大总管", afterSpeech), true);
+
+    plugin.rememberSelfTriggeredQuery("呼叫大总管帮我查内存", "execute");
+    assert.equal(plugin.shouldIgnoreSelfTriggeredQuery("呼叫大总管", afterSpeech), true);
+});
+
+test("console chat returns local wake and exit results and retains their history", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xiaoai-console-wake-"));
+    try {
+        const { plugin, speech } = fixture();
+        plugin.config.consoleStatePath = join(dir, "console.json");
+        delete plugin.recordConsoleEvent;
+        plugin.ensureReady = async () => {};
+        plugin.resolveConsoleAuthorization = async () => ({
+            authorized: true, expected: "test-token", fromHeader: "test-token",
+        });
+        const directives = [];
+        const waits = [];
+        plugin.executeDirective = async text => { directives.push(text); return true; };
+        plugin.waitForConversationResult = async query => { waits.push(query); return null; };
+        const route = "/api/chat/send";
+        const send = async text => {
+            const request = Readable.from([JSON.stringify({ text })]);
+            request.method = "POST";
+            const response = { setHeader() {}, end(body) { this.body = JSON.parse(body); } };
+            assert.equal(await plugin.handleConsoleApiRoute(
+                plugin.config, request, response, new URL(route, "http://localhost"), route
+            ), true);
+            return response;
+        };
+
+        const confirmation = await send("呼叫大总管");
+        assert.equal(confirmation.statusCode, 200);
+        assert.equal(confirmation.body.conversation.route, "wake-confirmation");
+        assert.deepEqual(confirmation.body.conversation.answers, [speech[0]]);
+        assert.equal(confirmation.body.conversation.query, "呼叫大总管");
+        const feed = await plugin.getConsoleConversationFeed();
+        assert.equal(feed.find(item => item.id === confirmation.body.conversation.id).query, "呼叫大总管");
+        assert.deepEqual(feed.find(item => item.source === "wake-confirmation").answers, [speech[0]]);
+        const stored = await loadPersistedConsoleState(plugin.config.consoleStatePath);
+        assert.equal(stored.events.find(event => event.kind === "wake.confirmed").conversationId,
+            confirmation.body.conversation.id);
+
+        const exit = await send("退出对话");
+        assert.equal(exit.statusCode, 200);
+        assert.equal(exit.body.conversation.route, "exit");
+        assert.equal(plugin.isDialogWindowActive(), false);
+        plugin.playText = async () => false;
+        const failure = await send("呼叫大总管");
+        assert.equal(failure.statusCode, 500);
+        assert.match(failure.body.error, /本地唤醒确认播报失败/);
+        assert.deepEqual(directives, []);
+        assert.deepEqual(waits, []);
+
+        const task = "呼叫大总管帮我查内存";
+        assert.equal((await send(task)).statusCode, 200);
+        assert.deepEqual(directives, [task]);
+        assert.deepEqual(waits, [task]);
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+});
+
+test("polling skips processed records before choosing a candidate and handles timestamp ties once", async () => {
+    const { plugin } = fixture();
+    const time = Date.now();
+    const wake = { requestId: "wake", time: time - 1850, query: "呼叫大总管", answers: [] };
+    const question = {
+        requestId: "question", time, query: "帮我查内存", answers: [{ tts: { text: "小米回复" } }],
+    };
+    const another = { ...question, requestId: "another", query: "现在几点" };
+    let records = [wake];
+    const received = [];
+    plugin.ensureReady = async () => {};
+    plugin.shouldUseHedgedConversationFetch = () => false;
+    plugin.noteConversationFetchLatency = () => {};
+    plugin.shouldIgnoreSelfTriggeredQuery = () => false;
+    plugin.minaClient = { fetchConversation: async () => ({ data: { records } }) };
+    plugin.handleIncomingQuery = async query => { received.push(query); };
+
+    await plugin.pollConversationOnce();
+    records = [question, another, wake];
+    await plugin.pollConversationOnce();
+    await plugin.pollConversationOnce();
+    await plugin.pollConversationOnce();
+    assert.deepEqual(received, [wake.query, question.query, another.query]);
 });
 
 test("console countdown follows server time, estimated playback tail, expiry and stale connection", () => {

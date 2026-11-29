@@ -7,7 +7,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/OpenClaw-Plugin-1f6feb?style=flat-square" alt="OpenClaw Plugin">
   <img src="https://img.shields.io/badge/Node.js-22.22.3%2B%20%7C%2024.15%2B%20%7C%2025.9%2B-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 22.22.3+ | 24.15+ | 25.9+">
-  <img src="https://img.shields.io/badge/TypeScript-5.x-3178c6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 5">
+  <img src="https://img.shields.io/badge/TypeScript-7.x-3178c6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 7">
 </p>
 
 ## 这是什么
@@ -20,6 +20,34 @@
 - 音量、唤醒词、工作模式、上下文记忆控制
 - 内嵌登录、设备切换、事件流和对话控制台
 - OpenClaw URL音频回复处理（Beta）
+
+## 可选的本地唤醒确认
+
+在插件配置 `plugins.entries.openclaw-plugin-xiaoai-cloud.config` 中加入以下字段，可先呼叫助手、听到本地确认后再提问。未配置 `wakeConfirmation` 或设置 `enabled: false` 时保持原有行为；对象存在且省略 `enabled` 时默认启用。仅在 `wake` 唤醒模式生效。
+
+```json
+{
+  "wakeWordPattern": "^[大那他它她][总縂宗][管馆冠]",
+  "dialogWindowSeconds": 30,
+  "wakeConfirmation": {
+    "enabled": true,
+    "assistantName": "大总管",
+    "prefixes": ["呼叫", "叫一下", "召唤", "呼唤"],
+    "allowBareWakeWord": true,
+    "replyTemplate": "{assistantName}在呢，接下来{dialogWindowSeconds}秒可以直接和我对话。",
+    "exitPhrases": ["结束对话", "退出对话", "退下吧"],
+    "exitReply": "好的，有事再叫我。"
+  }
+}
+```
+
+- “呼叫大总管”“叫一下那总管”：完整匹配后直接通过原生 TTS 确认，不调用大模型。前缀单独匹配，兼容唤醒词正则中的 `^`。
+- “大总管”：`allowBareWakeWord: true` 时本地确认；`false` 时沿用原有 Agent 路径。
+- “大总管帮我查内存”“呼叫大总管帮我查内存”：保留具体任务，交给当前配置的 Agent。
+- 确认成功后，窗口内可以省略助手名字；重复呼叫刷新窗口。窗口内完整说出退出口令会本地回复并关闭窗口。
+- 确认播报失败不会开启新窗口。音箱没有可靠的原生 TTS 结束事件，窗口从预计播报结束时计时；控制台显示估算说明、接管状态和消息来源。
+
+`assistantName` 只控制确认语中的名称，识别仍由 `wakeWordPattern` 决定。`prefixes`、`exitPhrases` 可设为空数组来关闭相应口令。窗口内仍需说“小爱同学”唤起收音；小米云端轮询和设备执行存在延迟，实际声音与拦截效果需要实机验证。
 
 ## 快速开始
 

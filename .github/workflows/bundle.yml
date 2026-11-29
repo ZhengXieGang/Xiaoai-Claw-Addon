@@ -47,6 +47,9 @@ jobs:
       - name: Verify publishable package
         run: npm pack --dry-run
 
+      - name: Test wake confirmation and OAuth bridge
+        run: node --test tests/wake-confirmation.test.mjs tests/oauth-client.test.mjs
+
       - name: Verify source install helpers
         run: |
           set -eu
@@ -83,6 +86,9 @@ jobs:
 
       - name: Verify publishable package
         run: npm pack --dry-run
+
+      - name: Test wake confirmation
+        run: node --test tests/wake-confirmation.test.mjs
 
       - name: Verify source Windows install helper
         shell: cmd

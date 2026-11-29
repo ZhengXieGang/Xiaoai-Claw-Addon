@@ -65,6 +65,7 @@
   "scripts": {
     "build": "tsc",
     "test:oauth": "npm run build && node --test tests/oauth-client.test.mjs",
+    "test:wake": "npm run build && node --test tests/wake-confirmation.test.mjs",
     "test:install": "node tests/install-overwrite-contract.mjs",
     "login:cli": "npm run build && node scripts/xiaomi-login-cli.mjs",
     "prepack": "npm run build",
@@ -82,7 +83,7 @@
     "json5": "^2.2.3"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "typescript": "^5.0.0"
+    "@types/node": "^22.20.7",
+    "typescript": "^7.0.2"
   }
 }

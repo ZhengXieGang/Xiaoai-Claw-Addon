@@ -2,6 +2,7 @@ import { chmod, mkdir, readFile, rename, unlink, writeFile } from "fs/promises";
 import { randomBytes } from "crypto";
 import path from "path";
 import { defaultPluginStorageDir } from "./openclaw-paths.js";
+import type { ConversationRoute } from "./wake-confirmation.js";
 
 export interface PersistedCloudProfile {
     account?: string;
@@ -106,6 +107,9 @@ export interface ConsoleEventEntry {
     title: string;
     detail?: string;
     audioUrl?: string;
+    conversationId?: string;
+    route?: ConversationRoute;
+    agentId?: string;
 }
 
 export interface PersistedSpeakerMuteState {

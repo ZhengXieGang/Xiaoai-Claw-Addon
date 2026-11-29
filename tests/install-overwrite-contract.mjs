@@ -29,7 +29,7 @@ assert.doesNotMatch(
   /for\s+\/f[^\r\n]*call\s+:run_openclaw/iu,
   "install.cmd must not call a batch label from a for /f child cmd.exe",
 );
-assert.match(linuxInstaller, /plugins install "\$PLUGIN_INSTALL_FORCE_FLAG"/u);
+assert.match(linuxInstaller, /plugins install (?:--accept-capabilities )?"\$PLUGIN_INSTALL_FORCE_FLAG"/u);
 assert.match(windowsInstaller, /plugins install --force/iu);
 assert.match(
   windowsInstaller,
@@ -353,7 +353,7 @@ assert.equal(
   true,
   "install.sh must attempt the force install",
 );
-assert.match(readFileSync(traceFile, "utf8"), /plugins install --force/u);
+assert.match(readFileSync(traceFile, "utf8"), /plugins install (?:--accept-capabilities )?--force/u);
 
 const unsupportedExistingTraceFile = join(
   testRoot,
@@ -465,7 +465,7 @@ assert.equal(
 );
 assert.doesNotMatch(
   readFileSync(legacyTraceFile, "utf8"),
-  /plugins install --force/u,
+  /plugins install (?:--accept-capabilities )?--force/u,
 );
 
 console.log("Install overwrite contract passed (Linux failure protection).");

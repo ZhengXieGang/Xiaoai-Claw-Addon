@@ -251,6 +251,79 @@ function initAccessPage() {
   }, 80);
 }
 
+export function formatVoiceTakeover(data, receivedAt, clientNow = Date.now()) {
+  let label = "正在读取接管状态…";
+  let hint = "仍需说“小爱同学”唤起收音";
+  let tone = "neutral";
+  if (data) {
+    const now = data.serverTime + clientNow - receivedAt;
+    if (clientNow - receivedAt > 10000) {
+      label = "接管状态暂未更新";
+    } else if (data.state === "confirming") {
+      label = "正在本地确认…";
+    } else if (data.state === "exiting") {
+      label = "正在退出对话…";
+    } else if (data.state === "proxy") {
+      label = "代理模式 · 持续接管";
+      tone = "active";
+    } else if (data.state === "silent") {
+      label = "静默模式 · 小爱原生处理";
+    } else if (data.expiresAt > now) {
+      tone = "active";
+      if (data.opensAt > now) {
+        label = "确认播报已提交 · 已接管";
+        hint = "窗口将从预计播报结束时开始计时";
+      } else {
+        label = `已接管 · 剩余 ${Math.ceil((data.expiresAt - now) / 1000)} 秒`;
+        if (data.timing === "estimated") hint += " · 计时起点为估算";
+      }
+    } else {
+      label = "等待唤醒 · 小爱原生处理";
+    }
+  }
+  return { label, hint, tone };
+}
+
+export function flattenConversationMessages(items) {
+  const routeLabels = {
+    "wake-confirmation": "本地唤醒请求 · 未调用 LLM",
+    "wake-word": "唤醒词匹配 · 交给 OpenClaw",
+    "dialog-window": "免唤醒窗口内接管",
+    proxy: "代理模式接管",
+    native: "小爱原生处理",
+    exit: "本地退出请求 · 未调用 LLM",
+    failed: "本地确认/退出播报失败 · 未调用 LLM",
+  };
+  const messages = [];
+  (Array.isArray(items) ? items : []).forEach((item) => {
+    if (item && item.query) {
+      messages.push({
+        id: `${item.id || item.requestId || item.time}-user`,
+        role: "user",
+        text: item.query,
+        time: item.time,
+        label: routeLabels[item.route] || "语音识别",
+      });
+    }
+    const answers = Array.isArray(item && item.answers) ? item.answers : [];
+    answers.forEach((answer, index) => {
+      if (!answer) return;
+      messages.push({
+        id: `${item.id || item.requestId || item.time}-assistant-${index}`,
+        role: "assistant",
+        text: answer,
+        time: item.time,
+        label: item.source === "xiaomi" ? "小米原生回复 · 实际播放状态未知"
+          : item.source === "wake-confirmation" ? `${item.route === "exit" ? "本地退出对话" : "本地唤醒确认"} · 未调用 LLM · 播报已提交`
+          : item.source === "transition" ? "插件过渡播报"
+          : item.source === "openclaw" ? `OpenClaw${item.agentId ? ` · ${item.agentId} Agent` : ""}`
+          : item.source === "console" ? "控制台直接播报" : "回复来源未知",
+      });
+    });
+  });
+  return messages;
+}
+
 function initConsolePage() {
   const locationUrl = new URL(window.location.href);
   const hashParams = new URLSearchParams(locationUrl.hash.replace(/^#/, ""));
@@ -264,6 +337,7 @@ function initConsolePage() {
 
   const API = {
     bootstrap: new URL("./api/bootstrap", window.location.href),
+    voiceTakeover: new URL("./api/voice-takeover", window.location.href),
     conversations: new URL("./api/conversations", window.location.href),
     events: new URL("./api/events", window.location.href),
     chatSend: new URL("./api/chat/send", window.location.href),
@@ -311,6 +385,8 @@ function initConsolePage() {
     composeMode: "chat",
     activeTab: "overview",
     bootstrap: null,
+    voiceTakeover: null,
+    voiceTakeoverReceivedAt: 0,
     refreshTimer: null,
     hasConversationRender: false,
     currentVolumeValue: 0,
@@ -447,6 +523,9 @@ function initConsolePage() {
     deviceList: byId("deviceList"),
     conversationScroll: byId("conversationScroll"),
     conversationList: byId("conversationList"),
+    voiceTakeoverStatus: byId("voiceTakeoverStatus"),
+    voiceTakeoverLabel: byId("voiceTakeoverLabel"),
+    voiceTakeoverHint: byId("voiceTakeoverHint"),
     eventScroll: byId("eventScroll"),
     eventList: byId("eventList"),
     chatStage: byId("chatStage"),
@@ -4575,11 +4654,27 @@ function initConsolePage() {
     return "设备已连接，控制台可以直接使用";
   }
 
+  function updateVoiceTakeover(data) {
+    if (!data || (state.voiceTakeover && data.serverTime < state.voiceTakeover.serverTime)) return;
+    state.voiceTakeover = data;
+    state.voiceTakeoverReceivedAt = Date.now();
+    renderVoiceTakeover();
+  }
+
+  function renderVoiceTakeover() {
+    if (!els.voiceTakeoverLabel) return;
+    const { label, hint, tone } = formatVoiceTakeover(state.voiceTakeover, state.voiceTakeoverReceivedAt);
+    els.voiceTakeoverLabel.textContent = label;
+    els.voiceTakeoverHint.textContent = hint;
+    els.voiceTakeoverStatus.dataset.tone = tone;
+  }
+
   function renderBootstrap(data) {
     const previousBootstrap = state.bootstrap;
     const previousDeviceId = getBootstrapDeviceId(previousBootstrap);
     const wasReady = state.bootstrap ? Boolean(state.bootstrap.ready) : false;
     state.bootstrap = data;
+    updateVoiceTakeover(data.voiceTakeover);
     const device = data.device || {};
     const currentDeviceId = getBootstrapDeviceId(data);
     const volume = data.volume || null;
@@ -4817,33 +4912,6 @@ function initConsolePage() {
     state.bootstrapInitialized = true;
   }
 
-  function flattenConversationMessages(items) {
-    const messages = [];
-    (Array.isArray(items) ? items : []).forEach((item) => {
-      if (item && item.query) {
-        messages.push({
-          id: `${item.id || item.requestId || item.time}-user`,
-          role: "user",
-          text: item.query,
-          time: item.time,
-        });
-      }
-      const answers = Array.isArray(item && item.answers) ? item.answers : [];
-      answers.forEach((answer, index) => {
-        if (!answer) {
-          return;
-        }
-        messages.push({
-          id: `${item.id || item.requestId || item.time}-assistant-${index}`,
-          role: "assistant",
-          text: answer,
-          time: item.time,
-        });
-      });
-    });
-    return messages;
-  }
-
   function renderConversations(items, options) {
     const shouldStickBottom =
       Boolean(options && options.forceStickBottom) ||
@@ -4875,7 +4943,7 @@ function initConsolePage() {
           <div class="chat-bubble chat-bubble-${escapeHtml(message.role)}">${escapeHtml(
             message.text
           )}</div>
-          <div class="chat-time">${escapeHtml(formatTime(message.time))}</div>
+          <div class="chat-time">${escapeHtml(formatTime(message.time))} · ${escapeHtml(message.label)}</div>
         </article>`;
       })
       .join("");
@@ -6406,6 +6474,7 @@ function initConsolePage() {
   function installRefreshTimer() {
     window.clearInterval(state.refreshTimer);
     state.refreshTimer = window.setInterval(() => {
+      apiFetch(API.voiceTakeover).then(updateVoiceTakeover).catch(() => {});
       if (!isControlTextEditing()) {
         refreshBootstrap(true);
       }
@@ -6416,6 +6485,7 @@ function initConsolePage() {
         refreshEvents(true);
       }
     }, 3000);
+    window.setInterval(renderVoiceTakeover, 1000);
   }
 
   function bindChatScroll() {
@@ -6964,8 +7034,10 @@ function boot() {
   }
 }
 
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", boot, { once: true });
-} else {
-  boot();
+if (typeof document !== "undefined") {
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot, { once: true });
+  } else {
+    boot();
+  }
 }

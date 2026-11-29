@@ -3442,6 +3442,8 @@ body[data-page="console"] .console-shell-tabs {
 }
 
 .chat-stage {
+  display: flex;
+  flex-direction: column;
   position: relative;
   height: 100%;
   min-height: 0;
@@ -3449,7 +3451,8 @@ body[data-page="console"] .console-shell-tabs {
 }
 
 .chat-scroll {
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   overflow: auto;
   scroll-padding-bottom: calc(var(--chat-composer-height) + 18px + env(safe-area-inset-bottom));
   padding: 10px 4px calc(var(--chat-composer-height) + 14px + env(safe-area-inset-bottom));
@@ -3459,6 +3462,23 @@ body[data-page="console"] .console-shell-tabs {
   display: grid;
   gap: 8px;
   align-content: start;
+}
+
+.chat-takeover {
+  display: flex;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  align-items: baseline;
+  gap: 4px 16px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-strong);
+  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.chat-takeover[data-tone="active"] strong {
+  color: var(--good);
 }
 
 .chat-day-divider {

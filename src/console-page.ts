@@ -361,6 +361,10 @@ ${renderSharedHead("XiaoAI Cloud Console", assetBasePath)}
 
         <section class="tab-panel" data-tab-panel="chat" hidden>
           <section class="chat-stage" id="chatStage">
+            <div class="chat-takeover" id="voiceTakeoverStatus" role="status" aria-live="polite">
+              <strong id="voiceTakeoverLabel">正在读取接管状态…</strong>
+              <span id="voiceTakeoverHint">仍需说“小爱同学”唤起收音</span>
+            </div>
             <div class="conversation-scroll chat-scroll" id="conversationScroll">
               <div class="conversation-list chat-list" id="conversationList"></div>
             </div>

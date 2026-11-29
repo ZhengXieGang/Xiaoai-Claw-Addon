@@ -182,6 +182,20 @@
         "type": "string",
         "description": "唤醒词规则。既可以写固定短语，也可以写正则源码；普通文字会按字面匹配。默认匹配“小虾/小瞎/小侠/小下”等。"
       },
+      "wakeConfirmation": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "可选的本地唤醒确认，仅在唤醒模式生效。不配置或 enabled=false 时保留原有行为；配置对象存在但省略 enabled 时启用。确认成功后开启免唤醒窗口，仍需“小爱同学”唤起收音。",
+        "properties": {
+          "enabled": { "type": "boolean", "description": "是否启用；省略时默认启用。" },
+          "assistantName": { "type": "string", "maxLength": 40, "description": "确认语中的显示名称，默认“我”；识别仍使用 wakeWordPattern。" },
+          "prefixes": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 40 }, "description": "纯唤醒指令前缀，默认呼叫、叫一下、召唤、呼唤；空数组表示不使用前缀。" },
+          "allowBareWakeWord": { "type": "boolean", "description": "默认 true。单说唤醒词也本地确认；false 时单说唤醒词仍调用 Agent。" },
+          "replyTemplate": { "type": "string", "maxLength": 240, "description": "确认语，支持 {assistantName} 和 {dialogWindowSeconds}。默认：{assistantName}在呢，接下来{dialogWindowSeconds}秒可以直接和我对话。" },
+          "exitPhrases": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 40 }, "description": "窗口内完整匹配后本地退出，默认结束对话、退出对话、退下吧；空数组表示不使用退出口令。" },
+          "exitReply": { "type": "string", "maxLength": 240, "description": "退出确认语，默认“好的，有事再叫我。”" }
+        }
+      },
       "dialogWindowSeconds": {
         "type": "integer",
         "description": "唤醒模式下，OpenClaw 主动播报后的免唤醒对话窗口时长，单位秒，默认 30。"

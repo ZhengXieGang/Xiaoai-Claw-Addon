@@ -4,6 +4,30 @@
 
 当前代码仍是 OpenClaw 插件形态。跨框架适配时，优先把下面图里的 OpenClaw 专有函数收口到 `HostAdapter`，不要继续在 `src/provider.ts` 里堆宿主分支。
 
+## 本地唤醒确认
+
+`src/wake-confirmation.ts` 负责可选配置、纯唤醒/退出的完整匹配、模板变量和原生 TTS 时长估算。未配置或禁用时不进入本地回复分支，`proxy`、`silent` 模式沿用原有路由。
+
+```mermaid
+flowchart TD
+    Q["handleIncomingQuery(query, hint)"] --> Enabled{"wake 模式且启用 wakeConfirmation?"}
+    Enabled -->|否| Legacy[原有模式路由]
+    Enabled -->|是| Match["matchLocalWakeCommand()"]
+    Match -->|具体任务 / 非本地口令| Legacy
+    Match -->|纯唤醒 / 窗口内退出| Local["replyToLocalWakeCommand()"]
+    Local --> Cancel[取消旧拦截 session 与补偿 guard]
+    Cancel --> Interrupt["sendFastSpeakerInterruptCommand()"]
+    Interrupt --> Drain["drainSpeakerInterrupts() 等待并发暂停结束"]
+    Drain --> Speak["playText() 原生 TTS，不创建 Agent Run"]
+    Speak -->|确认请求被接受| Window["armDialogWindow(预计播报结束时间)"]
+    Speak -->|失败| Failed[记录失败，不开启新窗口]
+    Window --> Console["voice-takeover API / bootstrap 与消息来源"]
+```
+
+退出在播报前关闭窗口，即使退出播报失败也保持关闭。`dialogWindowExplicitlyClosed` 阻止旧 Agent 结果重新开启窗口，后续明确唤醒可重新激活。服务停止、模式切换、设备重置会使未完成的本地确认失效。
+
+`ConsoleEventEntry` 的 `conversationId`、`route` 与 `agentId` 保存路由归属；云端原生回复仅代表记录存在，不代表确认实际播放。轻量 `/api/voice-takeover` 不触发设备查询，前端按服务端时间校正倒计时。回归入口：`npm run test:wake`。
+
 ## 1. 顶层运行时边界
 
 ```mermaid

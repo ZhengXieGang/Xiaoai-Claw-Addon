@@ -11,7 +11,7 @@ import { fileURLToPath } from "url";
 import { request as httpsRequest } from "https";
 import JSON5 from "json5";
 import {
-    estimateWakeReplyDurationMs,
+    estimateSpeechDurationMs,
     matchLocalWakeCommand,
     matchesPrefixedWakeWord,
     renderWakeReply,
@@ -8295,7 +8295,7 @@ class XiaoaiCloudPlugin {
                 if (!isCurrent()) return;
                 if (kind === "confirm") {
                     this.dialogWindowExplicitlyClosed = false;
-                    this.armDialogWindow((Date.now() + estimateWakeReplyDurationMs(reply)) / 1000);
+                    this.armDialogWindow((Date.now() + estimateSpeechDurationMs(reply)) / 1000);
                 }
                 this.recordConsoleEvent(kind === "confirm" ? "wake.confirmed" : "wake.exited",
                     kind === "confirm" ? "本地唤醒确认 · 未调用 LLM" : "本地退出对话 · 未调用 LLM",
@@ -10704,7 +10704,7 @@ class XiaoaiCloudPlugin {
     private async playText(text: string, options?: { localWakeReply?: boolean }) {
         const { device, miio, mina } = await this.ensureActionContext();
         const echoOptions = options?.localWakeReply ? {
-            ignoreWindowMs: estimateWakeReplyDurationMs(text) + SELF_TRIGGER_QUERY_IGNORE_WINDOW_MS,
+            ignoreWindowMs: estimateSpeechDurationMs(text) + SELF_TRIGGER_QUERY_IGNORE_WINDOW_MS,
             exactMatchOnly: true,
         } : undefined;
 
@@ -17105,6 +17105,16 @@ class XiaoaiCloudPlugin {
         return relayUrl;
     }
 
+    private recordOpenclawSpeech(text: string, remainingPlaybackMs?: number) {
+        const timeMs = Date.now();
+        this.lastOpenclawSpeech = { text, timeMs };
+        if (remainingPlaybackMs !== undefined) {
+            this.lastOpenclawSpeakTime = timeMs / 1000;
+            const playbackDelayMs = this.currentMode === "wake" ? remainingPlaybackMs : 0;
+            this.armDialogWindow((timeMs + playbackDelayMs) / 1000);
+        }
+    }
+
     private async finalizeSpokenToolReply(
         text: string,
         options?: {
@@ -17117,12 +17127,7 @@ class XiaoaiCloudPlugin {
         if (!played) {
             throw new Error("小爱音箱语音播报请求失败。");
         }
-        this.lastOpenclawSpeech = {
-            text,
-            timeMs: Date.now(),
-        };
-        this.lastOpenclawSpeakTime = Date.now() / 1000;
-        this.armDialogWindow(this.lastOpenclawSpeakTime);
+        this.recordOpenclawSpeech(text, estimateSpeechDurationMs(text));
         this.recordVoiceContextTurn("assistant", text);
         this.recordConsoleEvent(
             options?.consoleEventKind || "tool.speak",
@@ -17907,6 +17912,7 @@ class XiaoaiCloudPlugin {
             interrupt?: boolean;
             ignoreRecentFailure?: boolean;
             armDialogWindow?: boolean;
+            estimatedPlaybackDurationMs?: number;
             consoleEventKind?: string;
             consoleEventTitle?: string;
         }
@@ -18354,14 +18360,15 @@ class XiaoaiCloudPlugin {
                     typeof inheritedLoopRestoreType === "number"
                         ? inheritedLoopRestoreType
                         : readNumber(beforePlayback?.loopType);
-                this.lastOpenclawSpeech = {
-                    text: detail,
-                    timeMs: Date.now(),
-                };
-                if (options?.armDialogWindow) {
-                    this.lastOpenclawSpeakTime = Date.now() / 1000;
-                    this.armDialogWindow(this.lastOpenclawSpeakTime);
-                }
+                const pendingRelayEntry = pendingPlayback.relayUsageUrl
+                    ? this.readHostedAudioRelayEntry(pendingPlayback.relayUsageUrl)
+                    : undefined;
+                const pendingDurationMs =
+                    pendingRelayEntry?.durationMs || options?.estimatedPlaybackDurationMs || 0;
+                this.recordOpenclawSpeech(
+                    detail,
+                    options?.armDialogWindow ? pendingDurationMs : undefined
+                );
                 this.recordConsoleEvent(
                     options?.consoleEventKind || "tool.audio",
                     options?.consoleEventTitle || "OpenClaw 让小爱播放音频",
@@ -18569,14 +18576,19 @@ class XiaoaiCloudPlugin {
                 shouldArmLoopGuard && typeof deadlineAtMs !== "number"
                     ? Date.now() + EXTERNAL_AUDIO_PENDING_STARTUP_TIMEOUT_MS
                     : undefined;
-            this.lastOpenclawSpeech = {
-                text: detail,
-                timeMs: Date.now(),
-            };
-            if (options?.armDialogWindow) {
-                this.lastOpenclawSpeakTime = Date.now() / 1000;
-                this.armDialogWindow(this.lastOpenclawSpeakTime);
-            }
+            const playingDurationMs = initialSnapshotActivelyPlaying
+                ? Math.max(0, initialSnapshotDuration ?? 0)
+                : 0;
+            const playbackDurationMs =
+                relayDurationMs || playingDurationMs || options?.estimatedPlaybackDurationMs || 0;
+            const remainingPlaybackMs = Math.max(
+                0,
+                playbackDurationMs - (initialSnapshotActivelyPlaying ? initialSnapshotPosition : 0)
+            );
+            this.recordOpenclawSpeech(
+                detail,
+                options?.armDialogWindow ? remainingPlaybackMs : undefined
+            );
             this.recordConsoleEvent(
                 options?.consoleEventKind || "tool.audio",
                 options?.consoleEventTitle || "OpenClaw 让小爱播放音频",
@@ -20677,13 +20689,9 @@ class XiaoaiCloudPlugin {
             }
             this.markActiveVoiceAgentSpoken(joined, activeRun.sessionKey);
             this.cancelInterceptForActiveVoiceRun(activeRun, "voice_text_payload_started");
-            await this.playText(joined);
-            this.lastOpenclawSpeech = {
-                text: joined,
-                timeMs: Date.now(),
-            };
-            this.lastOpenclawSpeakTime = Date.now() / 1000;
-            this.armDialogWindow(this.lastOpenclawSpeakTime);
+            if (await this.playText(joined)) {
+                this.recordOpenclawSpeech(joined, estimateSpeechDurationMs(joined));
+            }
             this.recordVoiceContextTurn("assistant", joined, activeRun.sessionKey);
             this.recordConsoleEvent("tool.reply", "OpenClaw 文字回复", joined, "success");
             void this.sendOpenclawNotification(joined, "播报回传", {
@@ -21792,6 +21800,7 @@ class XiaoaiCloudPlugin {
                         title: readString(params.title) || text,
                         interrupt: false,
                         armDialogWindow: true,
+                        estimatedPlaybackDurationMs: estimateSpeechDurationMs(text),
                         consoleEventKind: "tool.tts-audio",
                         consoleEventTitle: "OpenClaw TTS 桥接播放",
                     });

@@ -271,7 +271,7 @@ export function formatVoiceTakeover(data, receivedAt, clientNow = Date.now()) {
     } else if (data.expiresAt > now) {
       tone = "active";
       if (data.opensAt > now) {
-        label = "确认播报已提交 · 已接管";
+        label = "播报已提交 · 已接管";
         hint = "窗口将从预计播报结束时开始计时";
       } else {
         label = `已接管 · 剩余 ${Math.ceil((data.expiresAt - now) / 1000)} 秒`;

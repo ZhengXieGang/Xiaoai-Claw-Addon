@@ -8,7 +8,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { createXiaoaiCloudPlugin } from "../dist/src/provider.js";
 import { savePersistedConsoleState, loadPersistedConsoleState } from "../dist/src/state-store.js";
 import {
-    estimateWakeReplyDurationMs,
+    estimateSpeechDurationMs,
     matchLocalWakeCommand,
     matchesPrefixedWakeWord,
     renderWakeReply,
@@ -86,7 +86,7 @@ test("pure wake stays local; acknowledgement uses dynamic duration and reserves 
     assert.equal(state.state, "speaking");
     assert.equal(state.timing, "estimated");
     assert.equal(state.expiresAt - state.opensAt, 45000);
-    assert.ok(state.opensAt > Date.now() + estimateWakeReplyDurationMs(speech[0]) - 200);
+    assert.ok(state.opensAt > Date.now() + estimateSpeechDurationMs(speech[0]) - 200);
     assert.equal(plugin.waitingForResponse, false);
     assert.ok(events.some(([kind]) => kind === "wake.confirmed"));
     assert.ok(events.some(([kind, , , , options]) => kind === "conversation.route" && options.conversationId === "record-1"));
@@ -117,6 +117,115 @@ test("direct tasks, bare-word opt-out, window expiry, proxy and silent routing",
     assert.equal(forwards.length, 4);
     assert.deepEqual(speech, []);
     plugin.stopPolling();
+});
+
+test("both OpenClaw text reply paths give long replies a full follow-up window", async (t) => {
+    const acknowledgedAt = 100_000;
+    const reply = "今天吃了两杯酸奶，一杯在早餐后，另一杯在下午。".repeat(12);
+    const duration = estimateSpeechDurationMs(reply);
+    assert.ok(duration > 35_000);
+    t.mock.timers.enable({ apis: ["Date"], now: acknowledgedAt });
+
+    for (const playReply of [
+        (plugin, text) => plugin.finalizeSpokenToolReply(text),
+        (plugin, text) => plugin.handleOpenclawFinalPayloads({ firstSpeakObserved: false }, [{ text }]),
+    ]) {
+        t.mock.timers.setTime(acknowledgedAt);
+        const { plugin, speech, forwards, events } = fixture();
+        plugin.continuousDialogWindow = 35;
+        plugin.sendOpenclawNotification = async () => false;
+        await plugin.handleIncomingQuery("呼叫大总管查下我今天吃了什么");
+        await playReply(plugin, reply);
+
+        const state = plugin.buildVoiceTakeoverState();
+        assert.deepEqual(speech, [reply]);
+        assert.equal(plugin.lastOpenclawSpeech.timeMs, acknowledgedAt);
+        assert.equal(plugin.lastOpenclawSpeakTime * 1000, acknowledgedAt);
+        assert.equal(state.state, "speaking");
+        assert.equal(state.timing, "estimated");
+        assert.equal(state.opensAt, acknowledgedAt + duration);
+        assert.equal(state.expiresAt, state.opensAt + 35_000);
+
+        t.mock.timers.setTime(state.opensAt + 100);
+        const followUp = "你刚说今天吃了多少酸奶";
+        await plugin.handleIncomingQuery(followUp);
+        assert.equal(plugin.buildVoiceTakeoverState().state, "active");
+        assert.equal(forwards.length, 2);
+        assert.equal(forwards[1].text, followUp);
+        assert.equal(events.at(-1)[4].route, "dialog-window");
+
+        await playReply(plugin, "两杯。");
+        const next = plugin.buildVoiceTakeoverState();
+        assert.equal(next.expiresAt - next.opensAt, 35_000);
+        assert.equal(plugin.isDialogWindowActive((next.expiresAt - 1) / 1000), true);
+        t.mock.timers.setTime(next.expiresAt + 1);
+        await plugin.handleIncomingQuery(followUp);
+        assert.equal(forwards.length, 2);
+        assert.equal(events.at(-1)[4].route, "native");
+    }
+});
+
+test("a rejected OpenClaw text reply does not refresh the window", async () => {
+    const { plugin } = fixture();
+    plugin.sendOpenclawNotification = async () => false;
+    plugin.playText = async () => false;
+    plugin.armDialogWindow(Date.now() / 1000 - 5);
+    const previous = plugin.lastDialogWindowOpenedAt;
+    await assert.rejects(plugin.finalizeSpokenToolReply("两杯。"), /语音播报请求失败/);
+    await plugin.handleOpenclawFinalPayloads({ firstSpeakObserved: false }, [{ text: "两杯。" }]);
+    assert.equal(plugin.lastDialogWindowOpenedAt, previous);
+});
+
+test("long replies in silent mode do not extend active voice polling", async (t) => {
+    const acknowledgedAt = 100_000;
+    t.mock.timers.enable({ apis: ["Date"], now: acknowledgedAt });
+    const { plugin } = fixture();
+    plugin.applyInterceptMode("silent");
+    plugin.continuousDialogWindow = 35;
+    plugin.sendOpenclawNotification = async () => false;
+    await plugin.finalizeSpokenToolReply("今天的长回复内容。".repeat(30));
+
+    t.mock.timers.setTime(acknowledgedAt + 40_000);
+    assert.equal(plugin.isActiveVoicePollingWindow(), false);
+});
+
+test("OpenClaw audio replies reserve the remaining playback before starting the countdown", async (t) => {
+    const acknowledgedAt = 100_000;
+    t.mock.timers.enable({ apis: ["Date"], now: acknowledgedAt });
+    const url = "https://example.test/audio-relay/reply.mp3";
+    const playing = { status: 1, duration: 60_000, position: 8_000, loopType: 3, trackList: [] };
+    for (const { snapshot, relayDurationMs, estimatedPlaybackDurationMs, remainingMs } of [
+        { snapshot: playing, remainingMs: 52_000 },
+        { snapshot: null, relayDurationMs: 60_000, remainingMs: 60_000 },
+        { snapshot: null, estimatedPlaybackDurationMs: 55_000, remainingMs: 55_000 },
+    ]) {
+        const { plugin } = fixture();
+        plugin.continuousDialogWindow = 35;
+        plugin.audioRelayEntries.set("reply", {
+            id: "reply", extension: ".mp3", durationMs: relayDurationMs, expiresAtMs: 200_000,
+        });
+        plugin.ensureActionContext = async () => ({
+            device: plugin.device,
+            mina: { playerPlayMusic: async () => ({ code: 0 }) },
+        });
+        plugin.resolveManagedAudioRelayCandidateUrls = async () => [url];
+        plugin.readSpeakerPlaybackSnapshotWithTiming = async () => null;
+        plugin.verifySpeakerPlaybackStarted = async () => ({
+            started: true,
+            snapshot,
+            startedByRelayHit: !snapshot,
+            relayHitObserved: !snapshot,
+        });
+        plugin.armExternalAudioLoopGuard = () => {};
+        plugin.resumeSpeaker = async () => true;
+        const played = await plugin.playAudioUrl(url, {
+            interrupt: false, armDialogWindow: true, estimatedPlaybackDurationMs,
+        });
+        assert.equal(Boolean(played.pending), !snapshot);
+        const state = plugin.buildVoiceTakeoverState();
+        assert.equal(state.opensAt, acknowledgedAt + remainingMs);
+        assert.equal(state.expiresAt - state.opensAt, 35_000);
+    }
 });
 
 test("rejected or throwing TTS cannot open a fresh window or dispatch an agent", async () => {
@@ -402,7 +511,7 @@ test("console countdown follows server time, estimated playback tail, expiry and
     // The browser clock differs from the server by a full day.
     const receivedAt = 86400000;
     const data = { state: "speaking", serverTime: 1000, opensAt: 3000, expiresAt: 6000, timing: "estimated" };
-    assert.match(formatVoiceTakeover(data, receivedAt, receivedAt).label, /确认播报已提交/);
+    assert.equal(formatVoiceTakeover(data, receivedAt, receivedAt).label, "播报已提交 · 已接管");
     const active = formatVoiceTakeover(data, receivedAt, receivedAt + 2500);
     assert.match(active.label, /剩余 3 秒/);
     assert.match(active.hint, /估算/);

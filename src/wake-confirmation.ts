@@ -92,6 +92,6 @@ export function renderWakeReply(config: WakeConfirmationConfig, dialogWindowSeco
 
 // Native TTS has no reliable end event on every model. Reserve four characters
 // per second plus startup time; the console identifies this anchor as estimated.
-export function estimateWakeReplyDurationMs(reply: string) {
+export function estimateSpeechDurationMs(reply: string) {
     return Math.max(1_000, Array.from(reply).length * 250 + 600);
 }

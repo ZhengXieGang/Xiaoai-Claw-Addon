@@ -594,7 +594,7 @@ interface ConversationFetchLatencyProfile {
 }
 
 type ConversationFetchWinner = {
-    record: any | null;
+    records: any[];
     source: "primary" | "hedge";
     elapsedMs: number;
 };
@@ -3061,6 +3061,7 @@ class XiaoaiCloudPlugin {
     };
     private consoleStateLoaded = false;
     private consoleStateWriteQueue: Promise<void> = Promise.resolve();
+    private profileWriteQueue: Promise<void> = Promise.resolve();
     private speakerControlMutationQueue: Promise<void> = Promise.resolve();
     private pendingAgentPromptCount = 0;
     private debugTraceSequence = 0;
@@ -3107,8 +3108,8 @@ class XiaoaiCloudPlugin {
     private nextPollAt = 0;
     private pollLoopRunner?: () => void;
     private pollLoopRunning = false;
-    private latestConversationFetchKey?: string;
-    private latestConversationFetchPromise?: Promise<any | null>;
+    private conversationFetchKey?: string;
+    private conversationFetchPromise?: Promise<any[]>;
     private conversationFetchInflightCount = 0;
     private openclawVoiceSessionKey?: string;
     private openclawVoiceSessionExpiresAt = 0;
@@ -3252,8 +3253,8 @@ class XiaoaiCloudPlugin {
         this.lastConversationTimestamp = 0;
         this.conversationCursorKeys.clear();
         this.lastConversationQuery = "";
-        this.latestConversationFetchKey = undefined;
-        this.latestConversationFetchPromise = undefined;
+        this.conversationFetchKey = undefined;
+        this.conversationFetchPromise = undefined;
         this.clearInterceptWindowState();
         this.wakeWordPatternSource = DEFAULT_WAKE_WORD_PATTERN;
         this.wakeWordRegex = new RegExp(DEFAULT_WAKE_WORD_PATTERN);
@@ -4279,17 +4280,22 @@ class XiaoaiCloudPlugin {
 
     private async loadConfig(force = false, signal?: AbortSignal): Promise<PluginConfig> {
         signal?.throwIfAborted();
-        if (!force && this.config) {
-            return this.config;
+        const previousConfig = this.config;
+        if (!force && previousConfig) {
+            return previousConfig;
         }
 
-        const config = await resolvePluginConfig(this.api, {
+        const loadedConfig = await resolvePluginConfig(this.api, {
             stateDir: this.serviceStateDir
         });
         signal?.throwIfAborted();
-        this.config = config;
-        await this.hydratePersistedAudioCalibrationState(config);
+        // A console save may have replaced the cached config while the profile was read.
+        if (this.config === previousConfig || !this.config) {
+            this.config = loadedConfig;
+        }
+        await this.hydratePersistedAudioCalibrationState(this.config);
         signal?.throwIfAborted();
+        const config = this.config ?? loadedConfig;
         this.wakeWordPatternSource = config.wakeWordPattern;
         this.wakeWordRegex = new RegExp(config.wakeWordPattern);
         this.continuousDialogWindow = clamp(
@@ -5865,21 +5871,11 @@ class XiaoaiCloudPlugin {
         const toolsDefinition = findOpenclawWorkspaceFileDefinition("tools");
         const nextToolsRule = toolsDefinition?.defaultContent || "";
 
-        let nextConfig = config;
-        let profilePromptMigrated = false;
-        if (looksLikeLegacyXiaoaiAgentWorkspacePrompt(config.openclawVoiceSystemPrompt)) {
-            nextConfig = {
-                ...nextConfig,
-                openclawVoiceSystemPrompt: nextPrompt,
-            };
-            profilePromptMigrated = true;
-        }
-
         let workspacePromptMigrated = false;
         let workspaceToolsMigrated = false;
         const globalConfig = await readOpenclawGlobalConfig(this.api).catch(() => undefined);
         signal.throwIfAborted();
-        const agentId = this.resolveManagedOpenclawAgentId(nextConfig, globalConfig);
+        const agentId = this.resolveManagedOpenclawAgentId(config, globalConfig);
         const { agentConfig } = this.readOpenclawAgentConfig(globalConfig, agentId);
         const workspacePath = this.resolveOpenclawAgentWorkspacePath(
             agentId,
@@ -5920,7 +5916,15 @@ class XiaoaiCloudPlugin {
         }
 
         signal.throwIfAborted();
+        let nextConfig = this.config ?? config;
+        const profilePromptMigrated = looksLikeLegacyXiaoaiAgentWorkspacePrompt(
+            nextConfig.openclawVoiceSystemPrompt
+        );
         if (profilePromptMigrated) {
+            nextConfig = {
+                ...nextConfig,
+                openclawVoiceSystemPrompt: nextPrompt,
+            };
             this.config = nextConfig;
             await this.persistResolvedProfile(nextConfig, this.device, true);
         }
@@ -5934,7 +5938,7 @@ class XiaoaiCloudPlugin {
             });
         }
 
-        return nextConfig;
+        return this.config ?? nextConfig;
     }
 
     private readOpenclawResponsesEndpointEnabled(
@@ -6309,7 +6313,7 @@ class XiaoaiCloudPlugin {
         this.device = device;
         await this.primeConversationCursor(signal);
         signal.throwIfAborted();
-        await this.persistResolvedProfile(config, device, false);
+        await this.persistResolvedProfile(this.config ?? config, device, false);
         signal.throwIfAborted();
         this.lastError = undefined;
 
@@ -8341,8 +8345,8 @@ class XiaoaiCloudPlugin {
         this.lastConversationTimestamp = 0;
         this.conversationCursorKeys.clear();
         this.lastConversationQuery = "";
-        this.latestConversationFetchKey = undefined;
-        this.latestConversationFetchPromise = undefined;
+        this.conversationFetchKey = undefined;
+        this.conversationFetchPromise = undefined;
         this.clearInterceptWindowState();
         this.continuousDialogWindow = DEFAULT_DIALOG_WINDOW_SECONDS;
         this.helperStatusCache = undefined;
@@ -8698,10 +8702,7 @@ class XiaoaiCloudPlugin {
             miDid: undefined,
             minaDeviceId: undefined,
         } satisfies PluginConfig;
-        await savePersistedProfile(
-            config.stateStorePath,
-            this.buildPersistedProfile(nextConfig)
-        );
+        await this.persistResolvedProfile(nextConfig, undefined, true);
 
         this.resetRuntimeState();
         const session = await this.ensureLoginSession(true).catch(() => null);
@@ -8812,10 +8813,12 @@ class XiaoaiCloudPlugin {
         strict = false
     ) {
         try {
-            await savePersistedProfile(
-                config.stateStorePath,
-                this.buildPersistedProfile(config, device)
+            const profile = this.buildPersistedProfile(config, device);
+            const write = this.profileWriteQueue.then(() =>
+                savePersistedProfile(config.stateStorePath, profile)
             );
+            this.profileWriteQueue = write.catch(() => undefined);
+            await write;
         } catch (error) {
             if (strict) {
                 throw error;
@@ -8835,7 +8838,7 @@ class XiaoaiCloudPlugin {
             DEFAULT_WAKE_WORD_PATTERN;
         const nextRegex = new RegExp(nextPattern);
         const nextConfig: PluginConfig = {
-            ...config,
+            ...(this.config ?? config),
             wakeWordPattern: nextPattern,
         };
         this.config = nextConfig;
@@ -8858,7 +8861,7 @@ class XiaoaiCloudPlugin {
             300
         );
         const nextConfig: PluginConfig = {
-            ...config,
+            ...(this.config ?? config),
             dialogWindowSeconds: nextSeconds,
         };
         this.config = nextConfig;
@@ -9869,9 +9872,8 @@ class XiaoaiCloudPlugin {
         options?: {
             timeoutMs?: number;
             maxAttempts?: number;
-            unprocessedOnly?: boolean;
         }
-    ): Promise<any | null> {
+    ): Promise<any[]> {
         const startedAtMs = Date.now();
         const fallbackActive = this.shouldUseHedgedConversationFetch(
             device.minaDeviceId
@@ -9913,10 +9915,7 @@ class XiaoaiCloudPlugin {
                 device.minaDeviceId,
                 Date.now() - startedAtMs
             );
-            const candidates = options?.unprocessedOnly
-                ? records.filter((record: any) => !this.hasProcessedConversationRecord(record))
-                : records;
-            return this.selectLatestConversationCandidate(candidates);
+            return records;
         } catch (error) {
             const consecutiveFailures = this.noteConversationFetchFailure(
                 device.minaDeviceId
@@ -9976,35 +9975,32 @@ class XiaoaiCloudPlugin {
         );
     }
 
-    private async fetchLatestConversationFor(
+    private async fetchConversationRecordsFor(
         minaClient: MiNAClient,
         device: DeviceContext,
         options?: {
             hedged?: boolean;
-            unprocessedOnly?: boolean;
         }
-    ): Promise<any | null> {
-        const unprocessedOnly = options?.unprocessedOnly === true;
-        const key = `${device.hardware}:${device.minaDeviceId}:${unprocessedOnly}`;
-        const fetchCandidate = () => this.performConversationFetch(minaClient, device, { unprocessedOnly });
+    ): Promise<any[]> {
+        const key = `${device.hardware}:${device.minaDeviceId}`;
+        const fetchRecords = () => this.performConversationFetch(minaClient, device);
         const allowHedge =
             options?.hedged === true &&
             this.shouldUseHedgedConversationFetch(device.minaDeviceId) &&
             this.conversationFetchInflightCount < MAX_CONVERSATION_FETCH_INFLIGHT - 1;
         if (allowHedge) {
             const primaryStartedAtMs = Date.now();
-            const primary: Promise<ConversationFetchWinner> =
-                fetchCandidate().then(
-                (record) => ({
-                    record,
-                    source: "primary" as const,
+            const primary = fetchRecords().then(
+                (records): ConversationFetchWinner => ({
+                    records,
+                    source: "primary",
                     elapsedMs: Math.max(0, Date.now() - primaryStartedAtMs),
                 })
             );
             const hedgeDelayMs = this.computeConversationFetchHedgeDelayMs(
                 device.minaDeviceId
             );
-            const hedge = (async () => {
+            const hedge = (async (): Promise<ConversationFetchWinner> => {
                 await sleep(hedgeDelayMs);
                 if (
                     this.conversationFetchInflightCount >=
@@ -10013,10 +10009,10 @@ class XiaoaiCloudPlugin {
                     return primary;
                 }
                 const hedgeStartedAtMs = Date.now();
-                const record = await fetchCandidate();
+                const records = await fetchRecords();
                 return {
-                    record,
-                    source: "hedge" as const,
+                    records,
+                    source: "hedge",
                     elapsedMs: Math.max(0, Date.now() - hedgeStartedAtMs),
                 };
             })();
@@ -10050,32 +10046,41 @@ class XiaoaiCloudPlugin {
                     ),
                 });
             }
-            return winner.record;
+            return winner.records;
         }
         if (
-            this.latestConversationFetchPromise &&
-            this.latestConversationFetchKey === key
+            this.conversationFetchPromise &&
+            this.conversationFetchKey === key
         ) {
-            return this.latestConversationFetchPromise;
+            return this.conversationFetchPromise;
         }
 
-        const request = fetchCandidate();
+        const request = fetchRecords();
 
-        this.latestConversationFetchKey = key;
-        this.latestConversationFetchPromise = request;
+        this.conversationFetchKey = key;
+        this.conversationFetchPromise = request;
 
         try {
             return await request;
         } finally {
-            if (this.latestConversationFetchPromise === request) {
-                this.latestConversationFetchKey = undefined;
-                this.latestConversationFetchPromise = undefined;
+            if (this.conversationFetchPromise === request) {
+                this.conversationFetchKey = undefined;
+                this.conversationFetchPromise = undefined;
             }
         }
     }
 
+    private async fetchLatestConversationFor(
+        minaClient: MiNAClient,
+        device: DeviceContext,
+        options?: { hedged?: boolean }
+    ) {
+        const records = await this.fetchConversationRecordsFor(minaClient, device, options);
+        return this.selectLatestConversationCandidate(records);
+    }
+
     private hasProcessedConversationRecord(record: any) {
-        const timestamp = Number(record?.time || 0);
+        const timestamp = readNumber(record?.time) || 0;
         if (timestamp !== this.lastConversationTimestamp) {
             return timestamp < this.lastConversationTimestamp;
         }
@@ -10085,7 +10090,7 @@ class XiaoaiCloudPlugin {
     }
 
     private advanceConversationCursor(record: any) {
-        const timestamp = Number(record.time || 0);
+        const timestamp = readNumber(record.time) || 0;
         const requestId = String(record.requestId || "");
         const query = String(record.query || "").trim();
         if (timestamp !== this.lastConversationTimestamp) this.conversationCursorKeys.clear();
@@ -10122,17 +10127,6 @@ class XiaoaiCloudPlugin {
                 `[XiaoAI Cloud] 初始化时读取最近会话失败，稍后会自动重试: ${message}`
             );
         }
-    }
-
-    private async fetchLatestConversation(): Promise<any | null> {
-        if (!this.minaClient || !this.device) {
-            throw new Error("小爱云后端尚未初始化。");
-        }
-
-        return this.fetchLatestConversationFor(this.minaClient, this.device, {
-            hedged: true,
-            unprocessedOnly: true,
-        });
     }
 
     private startPolling() {
@@ -10231,83 +10225,82 @@ class XiaoaiCloudPlugin {
 
     private async pollConversationOnce() {
         await this.ensureReady();
-        const latest = await this.fetchLatestConversation();
-        if (!latest) {
-            return;
+        const { minaClient, device } = this;
+        if (!minaClient || !device) {
+            throw new Error("小爱云后端尚未初始化。");
         }
 
-        const latestTimestamp = Number(latest.time || 0);
-        const latestRequestId = String(latest.requestId || "");
-        const latestQuery = String(latest.query || "").trim();
-        const recordAgeMs =
-            latestTimestamp > 0 ? Math.max(0, Date.now() - latestTimestamp) : 0;
-
-        if (!latestQuery || this.hasProcessedConversationRecord(latest)) {
-            return;
-        }
-
-        const normalizedConversation = this.normalizeConversationRecord(latest);
-        this.advanceConversationCursor(latest);
-
-        if (
-            this.shouldIgnoreStaleConversationRecord(
-                recordAgeMs,
-                normalizedConversation.answers.length > 0
-            )
-        ) {
-            await this.appendDebugTrace("conversation_record_ignored", {
-                reason: normalizedConversation.answers.length > 0
-                    ? "stale_answered_record"
-                    : "stale_unanswered_record",
-                requestId: latestRequestId || undefined,
-                query: latestQuery,
-                recordAgeMs,
-                answerCount: normalizedConversation.answers.length,
-            });
-            return;
-        }
-
-        if (
-            this.shouldIgnoreStartupStaleConversationRecord(
-                recordAgeMs,
-                normalizedConversation.answers.length > 0
-            )
-        ) {
-            await this.appendDebugTrace("conversation_record_ignored", {
-                reason: "startup_stale_answered_record",
-                requestId: latestRequestId || undefined,
-                query: latestQuery,
-                recordAgeMs,
-                answerCount: normalizedConversation.answers.length,
-            });
-            return;
-        }
-
-        if (this.shouldIgnoreSelfTriggeredQuery(latestQuery, latestTimestamp || Date.now())) {
-            return;
-        }
-        this.recordConsoleEvent(
-            "conversation.user",
-            "用户对小爱说",
-            normalizedConversation.query,
-            "info"
+        const records = await this.fetchConversationRecordsFor(minaClient, device, { hedged: true });
+        // The cursor treats every earlier timestamp as processed.
+        const orderedRecords = [...records].sort(
+            (left, right) => (readNumber(left?.time) || 0) - (readNumber(right?.time) || 0)
         );
-        for (const answer of normalizedConversation.answers) {
-            this.recordConsoleEvent(
-                "conversation.answer",
-                "小爱回复",
-                answer,
-                "success"
-            );
-        }
+        for (const record of orderedRecords) {
+            if (this.device !== device) {
+                return;
+            }
+            const query = readString(record?.query);
+            if (!query || this.hasProcessedConversationRecord(record)) {
+                continue;
+            }
 
-        console.log(`<- [语音识别/云端] "${latestQuery}" | 当前模式: ${this.currentMode}`);
-        await this.handleIncomingQuery(latestQuery, {
-            conversationId: normalizedConversation.id,
-            answersPresent: normalizedConversation.answers.length > 0,
-            answerCount: normalizedConversation.answers.length,
-            recordAgeMs,
-        });
+            const timestamp = readNumber(record.time) || 0;
+            const requestId = String(record.requestId || "") || undefined;
+            const nowMs = Date.now();
+            const recordAgeMs = timestamp > 0 ? Math.max(0, nowMs - timestamp) : 0;
+            const normalizedConversation = this.normalizeConversationRecord(record);
+            const answerCount = normalizedConversation.answers.length;
+            const answersPresent = answerCount > 0;
+            this.advanceConversationCursor(record);
+
+            if (this.shouldIgnoreStaleConversationRecord(recordAgeMs, answersPresent)) {
+                await this.appendDebugTrace("conversation_record_ignored", {
+                    reason: answersPresent ? "stale_answered_record" : "stale_unanswered_record",
+                    requestId,
+                    query,
+                    recordAgeMs,
+                    answerCount,
+                });
+                continue;
+            }
+
+            if (this.shouldIgnoreStartupStaleConversationRecord(recordAgeMs, answersPresent)) {
+                await this.appendDebugTrace("conversation_record_ignored", {
+                    reason: "startup_stale_answered_record",
+                    requestId,
+                    query,
+                    recordAgeMs,
+                    answerCount,
+                });
+                continue;
+            }
+
+            if (this.shouldIgnoreSelfTriggeredQuery(query, timestamp || nowMs)) {
+                continue;
+            }
+            this.recordConsoleEvent(
+                "conversation.user",
+                "用户对小爱说",
+                normalizedConversation.query,
+                "info"
+            );
+            for (const answer of normalizedConversation.answers) {
+                this.recordConsoleEvent(
+                    "conversation.answer",
+                    "小爱回复",
+                    answer,
+                    "success"
+                );
+            }
+
+            console.log(`<- [语音识别/云端] "${query}" | 当前模式: ${this.currentMode}`);
+            await this.handleIncomingQuery(query, {
+                conversationId: normalizedConversation.id,
+                answersPresent,
+                answerCount,
+                recordAgeMs,
+            });
+        }
     }
 
     private async handleIncomingQuery(
@@ -13161,9 +13154,9 @@ class XiaoaiCloudPlugin {
             comparableDirectiveText(command) ||
             command;
         while (Date.now() < deadlineAtMs) {
-            const latest = await this.performConversationFetch(mina, device).catch(
-                () => null
-            );
+            const latest = await this.performConversationFetch(mina, device)
+                .then((records) => this.selectLatestConversationCandidate(records))
+                .catch(() => null);
             if (latest && this.isNewerConversationRecord(latest, baselineTimestamp, baselineRequestId)) {
                 const normalizedQuery =
                     normalizeEventText(readString(latest?.query), 200) ||

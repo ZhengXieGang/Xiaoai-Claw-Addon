@@ -6,7 +6,12 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { createXiaoaiCloudPlugin } from "../dist/src/provider.js";
-import { savePersistedConsoleState, loadPersistedConsoleState } from "../dist/src/state-store.js";
+import {
+    loadPersistedConsoleState,
+    loadPersistedProfile,
+    savePersistedConsoleState,
+    savePersistedProfile,
+} from "../dist/src/state-store.js";
 import {
     estimateSpeechDurationMs,
     matchLocalWakeCommand,
@@ -392,6 +397,71 @@ test("Gateway startup and shutdown can finish during Xiaomi device discovery", a
     }
 });
 
+test("initialization preserves concurrent console saves during device discovery", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xiaoai-init-profile-"));
+    try {
+        const stateStorePath = join(dir, "profile.json");
+        await savePersistedProfile(stateStorePath, { dialogWindowSeconds: 30 });
+        const pluginConfig = { stateStorePath, debugLogEnabled: false };
+        const plugin = createXiaoaiCloudPlugin({
+            pluginConfig,
+            runtime: { state: { resolveStateDir: () => dir } },
+        });
+        const device = { name: "speaker-test", hardware: "L05B", minaDeviceId: "speaker-test", miDid: "did-test" };
+        const discoveryStarted = Promise.withResolvers();
+        const discovery = Promise.withResolvers();
+        plugin.migrateLegacyOpenclawAudioToolPrompts = async config => config;
+        plugin.logMicoapiHelperStatus = async () => {};
+        plugin.resolveDeviceContextFor = () => {
+            discoveryStarted.resolve();
+            return discovery.promise;
+        };
+        plugin.primeConversationCursor = async () => {};
+        plugin.recordConsoleEvent = () => {};
+        plugin.appendConsoleEvent = async () => {};
+        plugin.resolveConsoleAuthorization = async () => ({
+            authorized: true, expected: "test-token", fromHeader: "test-token",
+        });
+
+        const ready = plugin.ensureReady();
+        try {
+            await Promise.race([discoveryStarted.promise, ready]);
+            const updates = [
+                ["/api/device/dialog-window", { seconds: 60 }],
+                ["/api/device/wake-word", { pattern: "书房助手" }],
+            ];
+            await Promise.all(updates.map(async ([path, body]) => {
+                const request = Readable.from([JSON.stringify(body)]);
+                request.method = "POST";
+                const response = { setHeader() {}, end() {} };
+                assert.equal(await plugin.handleConsoleApiRoute(
+                    plugin.config, request, response, new URL(path, "http://localhost"), path
+                ), true);
+                assert.equal(response.statusCode, 200);
+            }));
+            const saved = await loadPersistedProfile(stateStorePath);
+            assert.equal(saved.dialogWindowSeconds, 60);
+            assert.equal(saved.wakeWordPattern, "书房助手");
+        } finally {
+            discovery.resolve(device);
+            await ready;
+        }
+
+        const saved = await loadPersistedProfile(stateStorePath);
+        assert.equal(saved.dialogWindowSeconds, 60);
+        assert.equal(saved.wakeWordPattern, "书房助手");
+        assert.equal(saved.minaDeviceId, device.minaDeviceId);
+        const reloaded = await plugin.loadConfig(true);
+        assert.equal(reloaded.dialogWindowSeconds, 60);
+        assert.equal(reloaded.wakeWordPattern, "书房助手");
+
+        pluginConfig.dialogWindowSeconds = 35;
+        assert.equal((await plugin.loadConfig(true)).dialogWindowSeconds, 35);
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+});
+
 test("native OAuth TTS records confirmation in existing echo suppression, without MiNA TTS fallback", async () => {
     const { plugin, forwards } = fixture();
     plugin.device.speakerFeatures.playText = { siid: 5, aiid: 3 };
@@ -485,7 +555,27 @@ test("console chat returns local wake and exit results and retains their history
     }
 });
 
-test("polling skips processed records before choosing a candidate and handles timestamp ties once", async () => {
+test("polling forwards same-batch questions in time order", async () => {
+    const { plugin, forwards } = fixture();
+    const now = Date.now();
+    const old = {
+        requestId: "old", time: now - 180_000, query: "昨天的天气",
+        answers: [{ tts: { text: "小米回复" } }],
+    };
+    const first = { requestId: "first", time: now - 2200, query: "帮我查内存", answers: [] };
+    const second = { requestId: "second", time: now - 300, query: "再查磁盘", answers: [] };
+    plugin.ensureReady = async () => {};
+    plugin.shouldUseHedgedConversationFetch = () => false;
+    plugin.minaClient = { fetchConversation: async () => ({ data: { records: [second, first, old] } }) };
+    plugin.armDialogWindow();
+
+    await plugin.pollConversationOnce();
+    assert.deepEqual(forwards.map(item => item.text), [first.query, second.query]);
+    await plugin.pollConversationOnce();
+    assert.equal(forwards.length, 2);
+});
+
+test("polling consumes unprocessed timestamp ties once within the batch", async () => {
     const { plugin } = fixture();
     const time = Date.now();
     const wake = { requestId: "wake", time: time - 1850, query: "呼叫小龙虾", answers: [] };
@@ -505,7 +595,7 @@ test("polling skips processed records before choosing a candidate and handles ti
     await plugin.pollConversationOnce();
     records = [question, another, wake];
     await plugin.pollConversationOnce();
-    await plugin.pollConversationOnce();
+    assert.deepEqual(received, [wake.query, question.query, another.query]);
     await plugin.pollConversationOnce();
     assert.deepEqual(received, [wake.query, question.query, another.query]);
 });

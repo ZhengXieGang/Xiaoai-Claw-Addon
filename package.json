@@ -64,7 +64,7 @@
   },
   "scripts": {
     "build": "tsc",
-    "test:install": "node tests/install-overwrite-contract.mjs",
+    "test:install": "node tests/install-overwrite-contract.mjs && node tests/configure-install-contract.mjs && node tests/configure-agent-selection.mjs",
     "login:cli": "npm run build && node scripts/xiaomi-login-cli.mjs",
     "prepack": "npm run build",
     "pack:dry-run": "npm pack --dry-run",

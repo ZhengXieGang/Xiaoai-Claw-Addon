@@ -899,7 +899,7 @@ function normalizeAgentId(value) {
                 "Use 1-64 letters, numbers, '_' or '-', and start with a letter or number."
         );
     }
-    if (agentId === "main") {
+    if (agentId.toLowerCase() === "main") {
         fail(
             `[install] --agent cannot be "main". ` +
                 `Choose another id, or omit --agent to use "${DEFAULT_AGENT_ID}".`
@@ -927,7 +927,7 @@ function determineDesiredAgent(pluginEntry, pluginId, fallbackAgentId, agentIdEx
         mergedConfig,
         desiredAgentId: agentIdExplicit
             ? fallbackAgentId
-            : configuredAgent && configuredAgent !== "main"
+            : configuredAgent && configuredAgent.toLowerCase() !== "main"
                 ? configuredAgent
                 : fallbackAgentId,
     };
@@ -1000,11 +1000,7 @@ function ensureDedicatedAgentDoesNotBecomeDefault(
         return nextAgentList;
     }
     const targetIndex = findAgentIndex(nextAgentList, desiredAgentId);
-    if (
-        !preserveExistingDefault &&
-        targetIndex >= 0 &&
-        isRecord(nextAgentList[targetIndex])
-    ) {
+    if (targetIndex >= 0 && isRecord(nextAgentList[targetIndex])) {
         nextAgentList[targetIndex] = {
             ...nextAgentList[targetIndex],
             default: false,
@@ -1107,7 +1103,10 @@ function configureOpenclaw(options) {
                 : ""
     );
     const agentAlreadyPresent = Boolean(listedTargetAgent) || Boolean(configTargetAgent);
-    const preserveExistingAgent = options.agentIdExplicit === true && agentAlreadyPresent;
+    // 显式指定已存在的 agent，或后续无参重装/升级沿用非默认已有 agent 时，保留其现有配置与 workspace
+    const preserveExistingAgent =
+        agentAlreadyPresent &&
+        (options.agentIdExplicit === true || desiredAgentId !== DEFAULT_AGENT_ID);
     if (!preserveExistingAgent) {
         ensureWorkspaceScaffold(desiredWorkspace, {
             openclawPackageDir: hostRuntime.packageDir,
@@ -1171,7 +1170,7 @@ function configureOpenclaw(options) {
     if (
         options.agentIdExplicit === true ||
         !nextPluginConfig.openclawAgent ||
-        nextPluginConfig.openclawAgent === "main"
+        readString(nextPluginConfig.openclawAgent).toLowerCase() === "main"
     ) {
         nextPluginConfig.openclawAgent = desiredAgentId;
     }
@@ -1202,6 +1201,10 @@ function configureOpenclaw(options) {
                 readString(listedTargetAgent?.workspace) ||
                 readString(configTargetAgent?.workspace) ||
                 desiredWorkspace;
+        }
+        // 当 agents.list 尚未显式记录 default 时，保留 OpenClaw CLI 返回的 default 标记
+        if (previousAgent.default === undefined && listedTargetAgent?.default === true) {
+            previousAgent.default = true;
         }
         logInfo(
             `[install] Reusing existing agent "${desiredAgentId}" without recreating its workspace or tool profile.`
@@ -1243,7 +1246,8 @@ function configureOpenclaw(options) {
             agentsConfig,
             desiredModel
         ),
-        reuseExistingAgent && previousAgent.default === true
+        reuseExistingAgent &&
+            (previousAgent.default === true || listedTargetAgent?.default === true)
     );
 
     const allow = Array.isArray(nextPlugins.allow)
